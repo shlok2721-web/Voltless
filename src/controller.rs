@@ -6,6 +6,7 @@ use bluer::rfcomm::Stream as RfcommStream;
 use bluer::Address;
 use rand::RngCore;
 use sha2::{Digest, Sha256};
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -56,11 +57,17 @@ pub async fn run_controller(
         None => UiEvent::DeviceStatus("No paired device found".into()),
     });
 
-    let mut cancel_tx: Option<watch::Sender<bool>> = None;
+    let mut pending_commands = VecDeque::new();
 
     loop {
         tokio::select! {
-            cmd = cmd_rx.recv() => {
+            cmd = async {
+                if let Some(cmd) = pending_commands.pop_front() {
+                    Some(cmd)
+                } else {
+                    cmd_rx.recv().await
+                }
+            } => {
                 let Some(cmd) = cmd else { break };
                 match cmd {
                     AppCommand::SendFile(path) => {
@@ -69,15 +76,33 @@ pub async fn run_controller(
                             continue;
                         };
                         let (ctx, crx) = watch::channel(false);
-                        cancel_tx = Some(ctx);
-                        if let Err(e) = do_send(&mut bt, addr, &path, &ui_tx, crx).await {
-                            let _ = ui_tx.send(UiEvent::TransferFinished { ok: false, message: e.to_string() });
+                        let send = do_send(&mut bt, addr, &path, &ui_tx, crx);
+                        tokio::pin!(send);
+
+                        let result = loop {
+                            tokio::select! {
+                                result = &mut send => break result,
+                                command = cmd_rx.recv() => match command {
+                                    Some(AppCommand::CancelTransfer) => {
+                                        let _ = ctx.send(true);
+                                    }
+                                    Some(command) => pending_commands.push_back(command),
+                                    None => {
+                                        let _ = ctx.send(true);
+                                        break Err(anyhow!("command channel closed"));
+                                    }
+                                }
+                            }
+                        };
+                        if let Err(e) = result {
+                            let _ = ui_tx.send(UiEvent::TransferFinished {
+                                ok: false,
+                                message: e.to_string(),
+                            });
                         }
                     }
                     AppCommand::CancelTransfer => {
-                        if let Some(tx) = cancel_tx.take() {
-                            let _ = tx.send(true);
-                        }
+                        let _ = ui_tx.send(UiEvent::Status("No active transfer".into()));
                     }
                     AppCommand::Reconnect => {
                         if let Some(addr) = device_addr {
@@ -103,9 +128,29 @@ pub async fn run_controller(
                 match incoming {
                     Ok(stream) => {
                         let (ctx, crx) = watch::channel(false);
-                        cancel_tx = Some(ctx);
-                        if let Err(e) = handle_incoming(stream, &ui_tx, crx).await {
-                            let _ = ui_tx.send(UiEvent::TransferFinished { ok: false, message: e.to_string() });
+                        let incoming = handle_incoming(stream, &ui_tx, crx);
+                        tokio::pin!(incoming);
+
+                        let result = loop {
+                            tokio::select! {
+                                result = &mut incoming => break result,
+                                command = cmd_rx.recv() => match command {
+                                    Some(AppCommand::CancelTransfer) => {
+                                        let _ = ctx.send(true);
+                                    }
+                                    Some(command) => pending_commands.push_back(command),
+                                    None => {
+                                        let _ = ctx.send(true);
+                                        break Err(anyhow!("command channel closed"));
+                                    }
+                                }
+                            }
+                        };
+                        if let Err(e) = result {
+                            let _ = ui_tx.send(UiEvent::TransferFinished {
+                                ok: false,
+                                message: e.to_string(),
+                            });
                         }
                     }
                     Err(e) => {
@@ -171,14 +216,20 @@ async fn do_send(
     addr: Address,
     path: &Path,
     ui_tx: &mpsc::UnboundedSender<UiEvent>,
-    cancel_rx: watch::Receiver<bool>,
+    mut cancel_rx: watch::Receiver<bool>,
 ) -> Result<()> {
     let _ = ui_tx.send(UiEvent::Status("Connecting over Bluetooth...".into()));
-    let raw_stream = bt.connect(addr).await?;
+    let raw_stream = tokio::select! {
+        _ = cancel_rx.changed() => return Err(anyhow!("transfer cancelled")),
+        result = bt.connect(addr) => result?,
+    };
     let mut ctrl = ControlChannel::new(raw_stream);
 
     let size = tokio::fs::metadata(path).await?.len();
-    let sha256 = sha256_file(path).await?;
+    let sha256 = tokio::select! {
+        _ = cancel_rx.changed() => return Err(anyhow!("transfer cancelled")),
+        result = sha256_file(path) => result?,
+    };
     let filename = path
         .file_name()
         .unwrap_or_default()
@@ -193,7 +244,7 @@ async fn do_send(
     let my_ip = wifi::current_default_iface_ip().await.ok().flatten();
     let listener = TcpListener::bind(("0.0.0.0", TRANSFER_PORT)).await?;
 
-    ctrl.send(&ControlMsg::SendOffer {
+    let offer = ControlMsg::SendOffer {
         session_id: session_id.clone(),
         filename,
         size,
@@ -203,11 +254,18 @@ async fn do_send(
             port: TRANSFER_PORT,
         },
         key,
-    })
-    .await?;
+    };
+    tokio::select! {
+        _ = cancel_rx.changed() => return Err(anyhow!("transfer cancelled")),
+        result = ctrl.send(&offer) => result?,
+    }
 
     let _ = ui_tx.send(UiEvent::Status("Waiting for phone to accept...".into()));
-    match ctrl.recv().await? {
+    let reply = tokio::select! {
+        _ = cancel_rx.changed() => return Err(anyhow!("transfer cancelled")),
+        result = ctrl.recv() => result?,
+    };
+    match reply {
         ControlMsg::Accept { .. } => {}
         ControlMsg::Reject { reason, .. } => return Err(anyhow!("rejected by phone: {reason}")),
         other => return Err(anyhow!("unexpected reply: {other:?}")),
@@ -217,6 +275,7 @@ async fn do_send(
     // path), or it couldn't and tells us about its hotspot instead
     // (fallback). Whichever happens first tells us which path we're on.
     let (stream, hotspot_ssid, restore_to) = tokio::select! {
+        _ = cancel_rx.changed() => return Err(anyhow!("transfer cancelled")),
         accepted = listener.accept() => {
             let (s, _) = accepted?;
             (s, None, None)
@@ -226,9 +285,15 @@ async fn do_send(
                 ControlMsg::HotspotInfo { ssid, password, endpoint, .. } => {
                     let _ = ui_tx.send(UiEvent::Status(format!("Joining hotspot {ssid}...")));
                     let restore = wifi::snapshot_active_connection().await.ok().flatten();
-                    wifi::connect_to_hotspot(&ssid, &password).await?;
+                    tokio::select! {
+                        _ = cancel_rx.changed() => return Err(anyhow!("transfer cancelled")),
+                        result = wifi::connect_to_hotspot(&ssid, &password) => result?,
+                    }
                     let ip = endpoint.ip.ok_or_else(|| anyhow!("hotspot info missing IP"))?;
-                    let s = TcpStream::connect((ip.as_str(), endpoint.port)).await?;
+                    let s = tokio::select! {
+                        _ = cancel_rx.changed() => return Err(anyhow!("transfer cancelled")),
+                        result = TcpStream::connect((ip.as_str(), endpoint.port)) => result?,
+                    };
                     (s, Some(ssid), restore)
                 }
                 other => return Err(anyhow!("unexpected message while waiting for connection: {other:?}")),
@@ -290,11 +355,15 @@ async fn do_send(
 async fn handle_incoming(
     raw_stream: RfcommStream,
     ui_tx: &mpsc::UnboundedSender<UiEvent>,
-    cancel_rx: watch::Receiver<bool>,
+    mut cancel_rx: watch::Receiver<bool>,
 ) -> Result<()> {
     let mut ctrl = ControlChannel::new(raw_stream);
 
-    match ctrl.recv().await? {
+    let message = tokio::select! {
+        _ = cancel_rx.changed() => return Err(anyhow!("transfer cancelled")),
+        result = ctrl.recv() => result?,
+    };
+    match message {
         ControlMsg::SendOffer {
             session_id,
             filename,
@@ -309,23 +378,30 @@ async fn handle_incoming(
             // destinations.
             let safe_name = Path::new(&filename)
                 .file_name()
+                .filter(|name| !name.is_empty())
                 .ok_or_else(|| anyhow!("invalid filename in offer"))?
                 .to_string_lossy()
                 .to_string();
             let dest_dir = dirs_next_downloads();
-            tokio::fs::create_dir_all(&dest_dir).await.ok();
+            tokio::fs::create_dir_all(&dest_dir).await?;
             let dest = dest_dir.join(safe_name);
 
-            ctrl.send(&ControlMsg::Accept {
+            let accept = ControlMsg::Accept {
                 session_id: session_id.clone(),
-            })
-            .await?;
+            };
+            tokio::select! {
+                _ = cancel_rx.changed() => return Err(anyhow!("transfer cancelled")),
+                result = ctrl.send(&accept) => result?,
+            }
 
             let _ = ui_tx.send(UiEvent::Status(format!("Receiving {filename}...")));
 
             // Try the fast path: connect straight to the sender's endpoint.
             let stream = if let Some(ip) = endpoint.ip.clone() {
-                TcpStream::connect((ip.as_str(), endpoint.port)).await.ok()
+                tokio::select! {
+                    _ = cancel_rx.changed() => return Err(anyhow!("transfer cancelled")),
+                    result = TcpStream::connect((ip.as_str(), endpoint.port)) => result.ok(),
+                }
             } else {
                 None
             };

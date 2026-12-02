@@ -21,6 +21,7 @@ use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 
 const CHUNK: usize = 64 * 1024;
+const AEAD_TAG_LEN: usize = 16;
 const DIR_UPLOADER: u8 = 1; // whoever is pushing file bytes
 const DIR_DOWNLOADER: u8 = 0; // whoever sends the single ack frame
 
@@ -62,6 +63,9 @@ async fn read_frame(
     let mut len_buf = [0u8; 4];
     stream.read_exact(&mut len_buf).await?;
     let len = u32::from_be_bytes(len_buf) as usize;
+    if !(AEAD_TAG_LEN..=CHUNK + AEAD_TAG_LEN).contains(&len) {
+        return Err(anyhow!("invalid encrypted frame length: {len}"));
+    }
 
     let mut buf = vec![0u8; len];
     stream.read_exact(&mut buf).await?;
@@ -98,19 +102,35 @@ pub async fn send_file(
         if *cancel.borrow() {
             return Err(anyhow!("transfer cancelled"));
         }
-        let n = file.read(&mut buf).await?;
+        let n = tokio::select! {
+            _ = cancel.changed() => return Err(anyhow!("transfer cancelled")),
+            result = file.read(&mut buf) => result?,
+        };
         if n == 0 {
             break;
         }
         hasher.update(&buf[..n]);
-        write_frame(&mut stream, &cipher, &mut out_ctr, DIR_UPLOADER, &buf[..n]).await?;
+        tokio::select! {
+            _ = cancel.changed() => return Err(anyhow!("transfer cancelled")),
+            result = write_frame(&mut stream, &cipher, &mut out_ctr, DIR_UPLOADER, &buf[..n]) => {
+                result?;
+            }
+        }
         sent += n as u64;
         let _ = progress.send(sent as f64 / size as f64);
     }
     // Empty frame marks end-of-file.
-    write_frame(&mut stream, &cipher, &mut out_ctr, DIR_UPLOADER, b"").await?;
+    tokio::select! {
+        _ = cancel.changed() => return Err(anyhow!("transfer cancelled")),
+        result = write_frame(&mut stream, &cipher, &mut out_ctr, DIR_UPLOADER, b"") => {
+            result?;
+        }
+    }
 
-    let ack = read_frame(&mut stream, &cipher, &mut in_ctr, DIR_DOWNLOADER).await?;
+    let ack = tokio::select! {
+        _ = cancel.changed() => return Err(anyhow!("transfer cancelled")),
+        result = read_frame(&mut stream, &cipher, &mut in_ctr, DIR_DOWNLOADER) => result?,
+    };
     let ack_hex = String::from_utf8_lossy(&ack).to_string();
     let our_hex = hex::encode(hasher.finalize());
     if ack_hex != our_hex {
@@ -124,11 +144,46 @@ pub async fn send_file(
 /// Receive a file into `dest`, verifying it against `expected_sha256`, then
 /// send back our own computed hash as an ack frame.
 pub async fn receive_file(
-    mut stream: TcpStream,
+    stream: TcpStream,
     key: [u8; 32],
     expected_size: u64,
     expected_sha256: &str,
     dest: &Path,
+    progress: mpsc::UnboundedSender<f64>,
+    cancel: watch::Receiver<bool>,
+) -> Result<()> {
+    // Refuse to truncate an existing file in the destination directory.
+    let file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dest)
+        .await?;
+
+    let result = receive_file_into(
+        stream,
+        key,
+        expected_size,
+        expected_sha256,
+        file,
+        progress,
+        cancel,
+    )
+    .await;
+
+    // Do not leave a partial or hash-invalid download behind.
+    if result.is_err() {
+        let _ = tokio::fs::remove_file(dest).await;
+    }
+
+    result
+}
+
+async fn receive_file_into(
+    mut stream: TcpStream,
+    key: [u8; 32],
+    expected_size: u64,
+    expected_sha256: &str,
+    mut file: File,
     progress: mpsc::UnboundedSender<f64>,
     mut cancel: watch::Receiver<bool>,
 ) -> Result<()> {
@@ -136,7 +191,6 @@ pub async fn receive_file(
     let mut out_ctr = 0u64;
     let mut in_ctr = 0u64;
 
-    let mut file = File::create(dest).await?;
     let mut hasher = Sha256::new();
     let mut received: u64 = 0;
     let size = expected_size.max(1);
@@ -145,19 +199,52 @@ pub async fn receive_file(
         if *cancel.borrow() {
             return Err(anyhow!("transfer cancelled"));
         }
-        let chunk = read_frame(&mut stream, &cipher, &mut in_ctr, DIR_UPLOADER).await?;
+        let chunk = tokio::select! {
+            _ = cancel.changed() => return Err(anyhow!("transfer cancelled")),
+            result = read_frame(&mut stream, &cipher, &mut in_ctr, DIR_UPLOADER) => result?,
+        };
         if chunk.is_empty() {
             break;
         }
+        let chunk_size = u64::try_from(chunk.len())?;
+        let next_received = received
+            .checked_add(chunk_size)
+            .ok_or_else(|| anyhow!("received file size overflow"))?;
+        if next_received > expected_size {
+            return Err(anyhow!(
+                "received more data than expected: limit {expected_size} bytes"
+            ));
+        }
+
         hasher.update(&chunk);
-        file.write_all(&chunk).await?;
-        received += chunk.len() as u64;
+        tokio::select! {
+            _ = cancel.changed() => return Err(anyhow!("transfer cancelled")),
+            result = file.write_all(&chunk) => result?,
+        }
+        received = next_received;
         let _ = progress.send(received as f64 / size as f64);
+    }
+
+    if received != expected_size {
+        return Err(anyhow!(
+            "received {received} bytes, expected {expected_size}"
+        ));
     }
     file.flush().await?;
 
     let our_hex = hex::encode(hasher.finalize());
-    write_frame(&mut stream, &cipher, &mut out_ctr, DIR_DOWNLOADER, our_hex.as_bytes()).await?;
+    tokio::select! {
+        _ = cancel.changed() => return Err(anyhow!("transfer cancelled")),
+        result = write_frame(
+            &mut stream,
+            &cipher,
+            &mut out_ctr,
+            DIR_DOWNLOADER,
+            our_hex.as_bytes(),
+        ) => {
+            result?;
+        }
+    }
 
     if our_hex != expected_sha256 {
         return Err(anyhow!(

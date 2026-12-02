@@ -54,9 +54,12 @@ Run it with:
 ## GitHub Actions artifacts and releases
 
 The workflow in `.github/workflows/build.yml` runs on pushes to `main`, pull
-requests, and manual dispatches. It checks formatting, checks all Cargo targets,
-builds the optimized Linux executable, and uploads
+requests, and manual dispatches. It checks formatting, restores a Rust dependency
+and build-artifact cache, builds the optimized Linux executable, and uploads
 `voltless-linux-x86_64.tar.gz` with a SHA-256 checksum as a workflow artifact.
+The cache is keyed using the resolved dependency lockfile; CI generates that file
+when it is missing. For reproducible dependency versions across runs, generate
+`Cargo.lock` locally and commit it with the application source.
 
 To publish a GitHub Release, push a version tag beginning with `v`, for example:
 

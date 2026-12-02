@@ -29,7 +29,9 @@ pub struct BtControl {
 
 impl BtControl {
     pub async fn new() -> Result<Self> {
-        let session = Session::new().await.context("failed to open BlueZ session")?;
+        let session = Session::new()
+            .await
+            .context("failed to open BlueZ session")?;
         let adapter = session
             .default_adapter()
             .await

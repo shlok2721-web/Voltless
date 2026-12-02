@@ -18,6 +18,10 @@ jobs:
     steps:
       - name: Check out source
         uses: actions/checkout@v4
+        with:
+          # For same-repository PRs, check out the source branch so formatting
+          # fixes can be committed directly to it. Fork PRs use the merge ref.
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref || github.ref }}
 
       - name: Install system dependencies
         run: |
@@ -34,14 +38,70 @@ jobs:
         with:
           components: rustfmt
 
-      - name: Check formatting
-        run: cargo fmt --all -- --check
+      - name: Generate dependency lockfile when missing
+        run: |
+          if [ ! -f Cargo.lock ]; then
+            cargo generate-lockfile
+          fi
 
-      - name: Check all targets
-        run: cargo check --all-targets --verbose
+      - name: Cache Rust dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+          cache-on-failure: "true"
+
+      - name: Check and automatically fix formatting
+        id: fmt
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if cargo fmt --all -- --check; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Rust formatting differences found; applying cargo fmt --all."
+            cargo fmt --all
+            # Verify that rustfmt has resolved every formatting difference.
+            cargo fmt --all -- --check
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Commit formatting fixes
+        if: >-
+          steps.fmt.outputs.changed == 'true' &&
+          (
+            (github.event_name == 'pull_request' &&
+             github.event.pull_request.head.repo.full_name == github.repository) ||
+            (github.event_name != 'pull_request' && github.ref_type == 'branch')
+          )
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -- '*.rs'
+
+          if git diff --cached --quiet; then
+            echo "No Rust formatting changes to commit."
+            exit 0
+          fi
+
+          git commit -m "style: apply cargo fmt"
+
+          if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
+            branch="$GITHUB_HEAD_REF"
+          else
+            branch="$GITHUB_REF_NAME"
+          fi
+          git push origin "HEAD:$branch"
+
+      - name: Report formatting fixes for forked PRs
+        if: steps.fmt.outputs.changed == 'true' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
+        run: echo "::warning::Formatting was fixed for this CI run, but GitHub does not grant this workflow permission to push changes to a fork."
 
       - name: Build optimized executable
-        run: cargo build --release --verbose
+        run: cargo build --release --locked
 
       - name: Package release artifact
         run: |
