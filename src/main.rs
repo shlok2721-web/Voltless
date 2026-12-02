@@ -1,7 +1,7 @@
 use gtk::prelude::*;
 use gtk::{
-    glib, Application, ApplicationWindow, Box as GtkBox, Button, FileDialog, Label, Orientation,
-    ProgressBar, Window as GtkWindow,
+    gdk, gio, glib, Application, ApplicationWindow, Box as GtkBox, Button, CssProvider,
+    FileDialog, HeaderBar, Image, Label, Orientation, ProgressBar, Window as GtkWindow,
 };
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -17,13 +17,90 @@ mod wifi;
 
 use controller::{AppCommand, UiEvent};
 
+/// Application-wide stylesheet. Kept deliberately small and theme-friendly:
+/// no hard-coded background colors, so it still looks correct under light,
+/// dark and high-contrast system themes.
+const STYLE_CSS: &str = "
+.voltless-card {
+    border: 1px solid alpha(currentColor, 0.15);
+    border-radius: 12px;
+    padding: 12px;
+}
+.voltless-dropzone {
+    border: 2px dashed alpha(currentColor, 0.25);
+    border-radius: 12px;
+    padding: 16px;
+}
+.voltless-dropzone.drag-active {
+    border-color: #3584e4;
+    background-color: alpha(#3584e4, 0.08);
+}
+.voltless-subtitle {
+    opacity: 0.7;
+    font-size: 90%;
+}
+.voltless-percent {
+    min-width: 3.2em;
+    font-feature-settings: \"tnum\";
+}
+.voltless-status-ok {
+    color: #26a269;
+}
+.voltless-status-error {
+    color: #e01b24;
+}
+";
+
 fn main() -> glib::ExitCode {
     let app = Application::builder()
         .application_id("dev.local.airdrop-lan")
         .build();
 
-    app.connect_activate(build_ui);
+    app.connect_activate(|app| {
+        load_css();
+        build_ui(app);
+    });
     app.run()
+}
+
+/// Installs the application stylesheet for the default display. Safe to
+/// call more than once; later calls just re-register the same provider.
+fn load_css() {
+    let provider = CssProvider::new();
+    provider.load_from_data(STYLE_CSS);
+    if let Some(display) = gdk::Display::default() {
+        gtk::style_context_add_provider_for_display(
+            &display,
+            &provider,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+    }
+}
+
+/// Small helper to build a `GtkBox` row containing a symbolic icon followed
+/// by a label. Used for the device-status row and inside buttons so icon
+/// and text stay vertically aligned.
+fn icon_label_row(icon_name: &str, text: &str, spacing: i32) -> (GtkBox, Image, Label) {
+    let row = GtkBox::new(Orientation::Horizontal, spacing);
+    let icon = Image::from_icon_name(icon_name);
+    let label = Label::new(Some(text));
+    row.append(&icon);
+    row.append(&label);
+    (row, icon, label)
+}
+
+/// Picks a symbolic icon name for a device-status string coming from the
+/// controller. This is purely cosmetic UI feedback; the controller never
+/// sends icon names itself.
+fn status_icon_name(status: &str) -> &'static str {
+    let lower = status.to_lowercase();
+    if lower.contains("fail") || lower.contains("error") || lower.contains("no paired") {
+        "dialog-warning-symbolic"
+    } else if lower.contains("paired") || lower.contains("connected") {
+        "bluetooth-active-symbolic"
+    } else {
+        "content-loading-symbolic"
+    }
 }
 
 fn build_ui(app: &Application) {
@@ -41,77 +118,178 @@ fn build_ui(app: &Application) {
 
     let window = ApplicationWindow::builder()
         .application(app)
-        .title("Wi-Fi Drop")
-        .default_width(380)
-        .default_height(240)
+        .title("Voltless")
+        .default_width(420)
+        .default_height(320)
         .build();
 
-    let root = GtkBox::new(Orientation::Vertical, 8);
-    root.set_margin_top(12);
-    root.set_margin_bottom(12);
-    root.set_margin_start(12);
-    root.set_margin_end(12);
+    // --- Header bar: app title/subtitle on the left, settings on the right.
+    let header = HeaderBar::new();
+    let title_box = GtkBox::new(Orientation::Vertical, 0);
+    title_box.set_valign(gtk::Align::Center);
+    let title_label = Label::new(Some("Voltless"));
+    title_label.add_css_class("heading");
+    let subtitle_label = Label::new(Some("Bluetooth-paired Wi-Fi transfer"));
+    subtitle_label.add_css_class("voltless-subtitle");
+    title_box.append(&title_label);
+    title_box.append(&subtitle_label);
+    header.set_title_widget(Some(&title_box));
+
+    let settings_btn = Button::from_icon_name("preferences-system-symbolic");
+    settings_btn.set_tooltip_text(Some("Settings"));
+    header.pack_end(&settings_btn);
+    window.set_titlebar(Some(&header));
+
+    // --- Root layout.
+    let root = GtkBox::new(Orientation::Vertical, 12);
+    root.set_margin_top(16);
+    root.set_margin_bottom(16);
+    root.set_margin_start(16);
+    root.set_margin_end(16);
+
+    // --- File drop zone card: pick a file by button click or drag-and-drop.
+    let dropzone = GtkBox::new(Orientation::Vertical, 8);
+    dropzone.add_css_class("voltless-dropzone");
+    dropzone.set_valign(gtk::Align::Center);
+
+    let (pick_content, pick_icon, _pick_text) =
+        icon_label_row("document-open-symbolic", "Choose File", 8);
+    pick_icon.set_pixel_size(16);
+    let pick_btn = Button::new();
+    pick_btn.set_child(Some(&pick_content));
+    pick_btn.set_halign(gtk::Align::Center);
 
     let file_label = Label::new(Some("No file selected"));
     file_label.set_wrap(true);
-    let pick_btn = Button::with_label("Choose File");
-    let device_label = Label::new(Some("Checking paired device..."));
+    file_label.set_justify(gtk::Justification::Center);
+    file_label.add_css_class("voltless-subtitle");
+
+    let hint_label = Label::new(Some("or drag a file here"));
+    hint_label.add_css_class("voltless-subtitle");
+
+    dropzone.append(&pick_btn);
+    dropzone.append(&file_label);
+    dropzone.append(&hint_label);
+    root.append(&dropzone);
+
+    // --- Device status card.
+    let device_card = GtkBox::new(Orientation::Horizontal, 8);
+    device_card.add_css_class("voltless-card");
+    let (device_row, device_icon, device_label) =
+        icon_label_row("content-loading-symbolic", "Checking paired device...", 8);
+    device_icon.set_pixel_size(16);
+    device_card.append(&device_row);
+    root.append(&device_card);
+
+    // --- Progress + status.
+    let progress_row = GtkBox::new(Orientation::Horizontal, 8);
+    let progress = ProgressBar::new();
+    progress.set_hexpand(true);
+    progress.set_valign(gtk::Align::Center);
+    let percent_label = Label::new(Some("0%"));
+    percent_label.add_css_class("voltless-percent");
+    progress_row.append(&progress);
+    progress_row.append(&percent_label);
+    root.append(&progress_row);
+
     let status_label = Label::new(Some(""));
     status_label.set_wrap(true);
-    let progress = ProgressBar::new();
-    let send_btn = Button::with_label("Send");
-    send_btn.set_sensitive(false);
-    let cancel_btn = Button::with_label("Cancel");
-    cancel_btn.set_sensitive(false);
-    let settings_btn = Button::with_label("Settings");
+    status_label.set_xalign(0.0);
+    root.append(&status_label);
 
-    let btn_row = GtkBox::new(Orientation::Horizontal, 6);
+    // --- Primary actions.
+    let btn_row = GtkBox::new(Orientation::Horizontal, 8);
+    btn_row.set_homogeneous(true);
+
+    let (send_content, _send_icon, _send_text) =
+        icon_label_row("document-send-symbolic", "Send", 6);
+    let send_btn = Button::new();
+    send_btn.set_child(Some(&send_content));
+    send_btn.add_css_class("suggested-action");
+    send_btn.set_sensitive(false);
+
+    let (cancel_content, _cancel_icon, _cancel_text) =
+        icon_label_row("process-stop-symbolic", "Cancel", 6);
+    let cancel_btn = Button::new();
+    cancel_btn.set_child(Some(&cancel_content));
+    cancel_btn.add_css_class("destructive-action");
+    cancel_btn.set_sensitive(false);
+
     btn_row.append(&send_btn);
     btn_row.append(&cancel_btn);
-    btn_row.append(&settings_btn);
-
-    root.append(&pick_btn);
-    root.append(&file_label);
-    root.append(&device_label);
-    root.append(&progress);
-    root.append(&status_label);
     root.append(&btn_row);
 
     window.set_child(Some(&root));
 
     let selected_file: Rc<RefCell<Option<PathBuf>>> = Rc::new(RefCell::new(None));
 
-    {
+    // Shared logic for "a file was picked", used by both the file dialog
+    // and drag-and-drop so the two paths can't drift apart.
+    let apply_picked_file = {
         let selected_file = selected_file.clone();
         let file_label = file_label.clone();
         let send_btn = send_btn.clone();
+        move |path: PathBuf| {
+            let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            file_label.set_text(&format!("{} ({})", name, human_size(size)));
+            *selected_file.borrow_mut() = Some(path);
+            send_btn.set_sensitive(true);
+        }
+    };
+
+    {
         let window = window.clone();
+        let apply_picked_file = apply_picked_file.clone();
         pick_btn.connect_clicked(move |_| {
             let dialog = FileDialog::builder().title("Select a file to send").build();
-            let selected_file = selected_file.clone();
-            let file_label = file_label.clone();
-            let send_btn = send_btn.clone();
-            dialog.open(Some(&window), gtk::gio::Cancellable::NONE, move |res| {
+            let apply_picked_file = apply_picked_file.clone();
+            dialog.open(Some(&window), gio::Cancellable::NONE, move |res| {
                 if let Ok(file) = res {
                     if let Some(path) = file.path() {
-                        let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-                        let name = path
-                            .file_name()
-                            .map(|n| n.to_string_lossy().to_string())
-                            .unwrap_or_default();
-                        file_label.set_text(&format!("{} ({})", name, human_size(size)));
-                        *selected_file.borrow_mut() = Some(path);
-                        send_btn.set_sensitive(true);
+                        apply_picked_file(path);
                     }
                 }
             });
         });
     }
 
+    // Drag-and-drop a file straight onto the drop zone.
+    {
+        let drop_target =
+            gtk::DropTarget::new(gdk::FileList::static_type(), gdk::DragAction::COPY);
+        let dropzone_for_enter = dropzone.clone();
+        drop_target.connect_enter(move |_, _, _| {
+            dropzone_for_enter.add_css_class("drag-active");
+            gdk::DragAction::COPY
+        });
+        let dropzone_for_leave = dropzone.clone();
+        drop_target.connect_leave(move |_| {
+            dropzone_for_leave.remove_css_class("drag-active");
+        });
+        let dropzone_for_drop = dropzone.clone();
+        let apply_picked_file = apply_picked_file.clone();
+        drop_target.connect_drop(move |_, value, _, _| {
+            dropzone_for_drop.remove_css_class("drag-active");
+            if let Ok(file_list) = value.get::<gdk::FileList>() {
+                if let Some(file) = file_list.files().into_iter().next() {
+                    if let Some(path) = file.path() {
+                        apply_picked_file(path);
+                        return true;
+                    }
+                }
+            }
+            false
+        });
+        dropzone.add_controller(drop_target);
+    }
+
     {
         let cmd_tx = cmd_tx.clone();
         let selected_file = selected_file.clone();
-        let send_btn = send_btn.clone();
         let send_btn_for_callback = send_btn.clone();
         let cancel_btn = cancel_btn.clone();
         send_btn.connect_clicked(move |_| {
@@ -141,19 +319,39 @@ fn build_ui(app: &Application) {
 
     // Drain backend events on the GTK main thread and update widgets.
     let progress_c = progress.clone();
+    let percent_c = percent_label.clone();
     let status_c = status_label.clone();
+    let device_icon_c = device_icon.clone();
     let device_c = device_label.clone();
     let send_btn_c = send_btn.clone();
     let cancel_btn_c = cancel_btn.clone();
     glib::spawn_future_local(async move {
         while let Some(event) = ui_rx.recv().await {
             match event {
-                UiEvent::DeviceStatus(s) => device_c.set_text(&s),
-                UiEvent::Progress(p) => progress_c.set_fraction(p),
-                UiEvent::Status(s) => status_c.set_text(&s),
+                UiEvent::DeviceStatus(s) => {
+                    device_icon_c.set_from_icon_name(Some(status_icon_name(&s)));
+                    device_c.set_text(&s);
+                }
+                UiEvent::Progress(p) => {
+                    progress_c.set_fraction(p);
+                    percent_c.set_text(&format!("{:.0}%", (p * 100.0).clamp(0.0, 100.0)));
+                }
+                UiEvent::Status(s) => {
+                    status_c.remove_css_class("voltless-status-ok");
+                    status_c.remove_css_class("voltless-status-error");
+                    status_c.set_text(&s);
+                }
                 UiEvent::TransferFinished { ok, message } => {
+                    status_c.remove_css_class("voltless-status-ok");
+                    status_c.remove_css_class("voltless-status-error");
+                    status_c.add_css_class(if ok {
+                        "voltless-status-ok"
+                    } else {
+                        "voltless-status-error"
+                    });
                     status_c.set_text(&message);
                     progress_c.set_fraction(if ok { 1.0 } else { 0.0 });
+                    percent_c.set_text(if ok { "100%" } else { "0%" });
                     send_btn_c.set_sensitive(true);
                     cancel_btn_c.set_sensitive(false);
                 }
@@ -170,25 +368,37 @@ fn open_settings_dialog(parent: &ApplicationWindow, cmd_tx: mpsc::UnboundedSende
         .title("Settings")
         .transient_for(parent)
         .modal(true)
-        .default_width(320)
+        .default_width(340)
         .build();
 
-    let box_ = GtkBox::new(Orientation::Vertical, 8);
-    box_.set_margin_top(12);
-    box_.set_margin_bottom(12);
-    box_.set_margin_start(12);
-    box_.set_margin_end(12);
+    let header = HeaderBar::new();
+    header.set_show_title_buttons(true);
+    settings_window.set_titlebar(Some(&header));
 
-    box_.append(&Label::new(Some(
-        "Paired device status is shown on the main window.",
-    )));
+    let box_ = GtkBox::new(Orientation::Vertical, 10);
+    box_.set_margin_top(16);
+    box_.set_margin_bottom(16);
+    box_.set_margin_start(16);
+    box_.set_margin_end(16);
 
-    let reconnect_btn = Button::with_label("Reconnect");
-    let forget_btn = Button::with_label("Forget Device");
-    let close_btn = Button::with_label("Close");
+    let info_label = Label::new(Some("Paired device status is shown on the main window."));
+    info_label.set_wrap(true);
+    info_label.add_css_class("voltless-subtitle");
+    box_.append(&info_label);
+
+    let (reconnect_content, _reconnect_icon, _reconnect_text) =
+        icon_label_row("view-refresh-symbolic", "Reconnect", 6);
+    let reconnect_btn = Button::new();
+    reconnect_btn.set_child(Some(&reconnect_content));
+
+    let (forget_content, _forget_icon, _forget_text) =
+        icon_label_row("edit-delete-symbolic", "Forget Device", 6);
+    let forget_btn = Button::new();
+    forget_btn.set_child(Some(&forget_content));
+    forget_btn.add_css_class("destructive-action");
+
     box_.append(&reconnect_btn);
     box_.append(&forget_btn);
-    box_.append(&close_btn);
     settings_window.set_child(Some(&box_));
 
     {
@@ -202,10 +412,6 @@ fn open_settings_dialog(parent: &ApplicationWindow, cmd_tx: mpsc::UnboundedSende
         forget_btn.connect_clicked(move |_| {
             let _ = cmd_tx.send(AppCommand::Forget);
         });
-    }
-    {
-        let settings_window = settings_window.clone();
-        close_btn.connect_clicked(move |_| settings_window.close());
     }
 
     settings_window.present();
