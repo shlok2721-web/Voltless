@@ -1,13 +1,14 @@
 use crate::bluetooth::BtControl;
 use crate::protocol::{ControlMsg, Endpoint};
 use crate::{keyring, transfer, wifi};
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use bluer::rfcomm::Stream as RfcommStream;
 use bluer::Address;
 use rand::RngCore;
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
@@ -26,9 +27,17 @@ pub enum UiEvent {
     TransferFinished { ok: bool, message: String },
 }
 
-/// Fixed local port used for both the fast-path listener and the fallback
-/// hotspot listener. One Android device at a time, so a fixed port is fine.
+/// Fixed local port used for both directions' listeners. One Android device
+/// at a time, so a fixed port is fine.
 const TRANSFER_PORT: u16 = 51117;
+
+/// How long we'll wait for a TCP probe before deciding an endpoint isn't
+/// reachable yet.
+const REACHABILITY_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// How long we'll wait for NetworkManager to hand us an IP address after
+/// joining a hotspot.
+const HOTSPOT_JOIN_TIMEOUT: Duration = Duration::from_secs(25);
 
 pub async fn run_controller(
     mut cmd_rx: mpsc::UnboundedReceiver<AppCommand>,
@@ -46,16 +55,45 @@ pub async fn run_controller(
         Ok(Some((mac, _name))) => mac.parse().ok(),
         _ => None,
     };
+
     if device_addr.is_none() {
-        if let Ok(addr) = bt.find_paired_device().await {
-            device_addr = Some(addr);
-            let _ = keyring::save_device(&addr.to_string(), "Paired phone").await;
+        // Bootstrap only. We never auto-pick "the first paired device" once
+        // something is registered -- but with nothing registered yet and
+        // exactly one bonded phone, that's an unambiguous default. With
+        // zero or several bonded devices we can't guess, so we just report
+        // the situation; the user resolves it by pairing only the one
+        // phone they intend to use (a dedicated device-picker dialog is a
+        // reasonable follow-up, not included here).
+        match bt.list_paired_devices().await {
+            Ok(devices) if devices.len() == 1 => {
+                let dev = &devices[0];
+                device_addr = Some(dev.address);
+                let _ = keyring::save_device(&dev.address.to_string(), &dev.name).await;
+            }
+            Ok(devices) if devices.len() > 1 => {
+                let _ = ui_tx.send(UiEvent::Status(
+                    "Multiple paired devices found; unpair all but your phone, then Reconnect"
+                        .into(),
+                ));
+            }
+            _ => {}
         }
     }
+
     let _ = ui_tx.send(match device_addr {
-        Some(a) => UiEvent::DeviceStatus(format!("Paired: {a}")),
+        Some(a) => UiEvent::DeviceStatus(format!("Registered: {a}")),
         None => UiEvent::DeviceStatus("No paired device found".into()),
     });
+
+    let mut link: Option<ControlChannel> = None;
+
+    // Try to come up already connected rather than waiting passively for
+    // the first SendFile or incoming request.
+    if let Some(addr) = device_addr {
+        if let Err(e) = ensure_link(&mut bt, addr, &mut link, &ui_tx).await {
+            let _ = ui_tx.send(UiEvent::DeviceStatus(format!("Not connected: {e}")));
+        }
+    }
 
     let mut pending_commands = VecDeque::new();
 
@@ -75,8 +113,17 @@ pub async fn run_controller(
                             let _ = ui_tx.send(UiEvent::Status("No paired device".into()));
                             continue;
                         };
+                        if let Err(e) = ensure_link(&mut bt, addr, &mut link, &ui_tx).await {
+                            let _ = ui_tx.send(UiEvent::TransferFinished {
+                                ok: false,
+                                message: format!("Bluetooth connection failed: {e}"),
+                            });
+                            continue;
+                        }
+                        let ctrl = link.as_mut().expect("ensure_link just populated it");
+
                         let (ctx, crx) = watch::channel(false);
-                        let send = do_send(&mut bt, addr, &path, &ui_tx, crx);
+                        let send = do_send(ctrl, &path, &ui_tx, crx);
                         tokio::pin!(send);
 
                         let result = loop {
@@ -95,6 +142,9 @@ pub async fn run_controller(
                             }
                         };
                         if let Err(e) = result {
+                            if is_link_broken(&e) {
+                                link = None;
+                            }
                             let _ = ui_tx.send(UiEvent::TransferFinished {
                                 ok: false,
                                 message: e.to_string(),
@@ -105,35 +155,71 @@ pub async fn run_controller(
                         let _ = ui_tx.send(UiEvent::Status("No active transfer".into()));
                     }
                     AppCommand::Reconnect => {
-                        if let Some(addr) = device_addr {
-                            match bt.connect(addr).await {
-                                Ok(_) => { let _ = ui_tx.send(UiEvent::DeviceStatus(format!("Connected: {addr}"))); }
-                                Err(e) => { let _ = ui_tx.send(UiEvent::DeviceStatus(format!("Reconnect failed: {e}"))); }
-                            }
+                        let Some(addr) = device_addr else {
+                            let _ = ui_tx.send(UiEvent::DeviceStatus("No paired device".into()));
+                            continue;
+                        };
+                        link = None;
+                        if let Err(e) = ensure_link(&mut bt, addr, &mut link, &ui_tx).await {
+                            let _ = ui_tx.send(UiEvent::DeviceStatus(format!("Reconnect failed: {e}")));
                         }
                     }
                     AppCommand::Forget => {
                         let _ = keyring::forget_device().await;
                         device_addr = None;
+                        link = None;
                         let _ = ui_tx.send(UiEvent::DeviceStatus("No paired device".into()));
                     }
                 }
             }
 
-            // Android-initiated connection: either it is pushing a file to us
-            // (SendOffer) or asking to pull one (ReceiveRequest). This keeps
-            // the Linux side able to both send and receive, per spec, even
-            // though the UI's primary affordance is sending.
-            incoming = bt.accept_incoming() => {
+            // Only listened for while we have no persistent connection yet
+            // -- once `link` is established we read further messages off
+            // it directly (see the `msg` branch below) instead of treating
+            // every message as a brand new RFCOMM socket.
+            incoming = bt.accept_incoming(), if link.is_none() => {
                 match incoming {
                     Ok(stream) => {
+                        let peer_ok = match (stream.peer_addr(), device_addr) {
+                            (Ok(peer), Some(registered)) => peer.addr == registered,
+                            (Ok(_), None) => true, // nothing registered yet; let bootstrap/Settings sort it out
+                            (Err(_), _) => false,
+                        };
+                        if peer_ok {
+                            link = Some(ControlChannel::new(stream));
+                            let _ = ui_tx.send(UiEvent::DeviceStatus("Connected".into()));
+                        } else {
+                            let _ = ui_tx.send(UiEvent::Status(
+                                "Rejected a Bluetooth connection from a device other than the registered phone".into(),
+                            ));
+                        }
+                    }
+                    Err(e) => {
+                        let _ = ui_tx.send(UiEvent::Status(format!("Bluetooth listener error: {e}")));
+                    }
+                }
+            }
+
+            // New, unsolicited messages on an already-established
+            // connection -- today that's only ever Android pushing a file
+            // at us (`ReceiveRequest`); anything else here is unexpected
+            // and logged, not acted on.
+            msg = async {
+                match &mut link {
+                    Some(ctrl) => ctrl.recv().await,
+                    None => std::future::pending::<Result<ControlMsg>>().await,
+                }
+            }, if link.is_some() => {
+                match msg {
+                    Ok(m @ ControlMsg::ReceiveRequest { .. }) => {
+                        let ctrl = link.as_mut().expect("link is Some in this branch");
                         let (ctx, crx) = watch::channel(false);
-                        let incoming = handle_incoming(stream, &ui_tx, crx);
-                        tokio::pin!(incoming);
+                        let recv_fut = handle_receive_request(ctrl, m, &ui_tx, crx);
+                        tokio::pin!(recv_fut);
 
                         let result = loop {
                             tokio::select! {
-                                result = &mut incoming => break result,
+                                result = &mut recv_fut => break result,
                                 command = cmd_rx.recv() => match command {
                                     Some(AppCommand::CancelTransfer) => {
                                         let _ = ctx.send(true);
@@ -147,14 +233,24 @@ pub async fn run_controller(
                             }
                         };
                         if let Err(e) = result {
+                            if is_link_broken(&e) {
+                                link = None;
+                            }
                             let _ = ui_tx.send(UiEvent::TransferFinished {
                                 ok: false,
                                 message: e.to_string(),
                             });
                         }
                     }
+                    Ok(other) => {
+                        let _ = ui_tx.send(UiEvent::Status(format!(
+                            "Ignored unexpected message for session {}",
+                            other.session_id()
+                        )));
+                    }
                     Err(e) => {
-                        let _ = ui_tx.send(UiEvent::Status(format!("Bluetooth listener error: {e}")));
+                        link = None;
+                        let _ = ui_tx.send(UiEvent::DeviceStatus(format!("Disconnected: {e}")));
                     }
                 }
             }
@@ -162,10 +258,42 @@ pub async fn run_controller(
     }
 }
 
-/// Wraps the RFCOMM stream's read half in a BufReader that we keep alive for
-/// the whole control-channel lifetime, so a single buffered read can never
-/// silently swallow bytes belonging to the next JSON line (a bug you'd hit
-/// by constructing a fresh BufReader per call).
+/// Connects (if not already connected) to the registered device and stores
+/// the resulting persistent control channel in `link`. A no-op if `link` is
+/// already populated, so callers can call this freely before every
+/// operation without tearing down a healthy connection.
+async fn ensure_link(
+    bt: &mut BtControl,
+    addr: Address,
+    link: &mut Option<ControlChannel>,
+    ui_tx: &mpsc::UnboundedSender<UiEvent>,
+) -> Result<()> {
+    if link.is_some() {
+        return Ok(());
+    }
+    let _ = ui_tx.send(UiEvent::Status("Connecting over Bluetooth...".into()));
+    let stream = bt.connect(addr).await?;
+    *link = Some(ControlChannel::new(stream));
+    let _ = ui_tx.send(UiEvent::DeviceStatus(format!("Connected: {addr}")));
+    Ok(())
+}
+
+/// Best-effort classification of "was that error the control channel
+/// dying" (worth dropping `link` and reconnecting next time) versus some
+/// unrelated failure (Wi-Fi, file I/O, user cancellation) where the
+/// Bluetooth link itself is presumably still fine.
+fn is_link_broken(e: &anyhow::Error) -> bool {
+    let msg = e.to_string();
+    msg.contains("Bluetooth control channel closed")
+        || msg.contains("Broken pipe")
+        || msg.contains("Connection reset")
+        || msg.contains("connect control profile")
+}
+
+/// Wraps the RFCOMM stream's read half in a BufReader that we keep alive
+/// for the whole control-channel lifetime (now spanning many transfers, not
+/// just one), so a single buffered read can never silently swallow bytes
+/// belonging to the next JSON line.
 struct ControlChannel {
     reader: BufReader<tokio::io::ReadHalf<RfcommStream>>,
     writer: tokio::io::WriteHalf<RfcommStream>,
@@ -211,20 +339,39 @@ async fn sha256_file(path: &Path) -> Result<String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
+/// Picks the next available destination path for an incoming file, so a
+/// repeat filename never silently clobbers (or outright fails against) an
+/// existing one: `name.ext`, `name (1).ext`, `name (2).ext`, ...
+async fn unique_destination(dir: &Path, filename: &str) -> PathBuf {
+    let candidate = dir.join(filename);
+    if tokio::fs::metadata(&candidate).await.is_err() {
+        return candidate;
+    }
+    let (stem, ext) = match filename.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
+        _ => (filename.to_string(), String::new()),
+    };
+    for n in 1..10_000u32 {
+        let candidate = dir.join(format!("{stem} ({n}){ext}"));
+        if tokio::fs::metadata(&candidate).await.is_err() {
+            return candidate;
+        }
+    }
+    // We give up trying to find a free name; `receive_file`'s `create_new`
+    // still refuses to silently overwrite whatever's there.
+    dir.join(filename)
+}
+
+/// Linux -> Android. See the endpoint-ownership note in `protocol.rs`:
+/// Android always owns the receiving endpoint here, so we never bind or
+/// advertise a listener of our own, and we never guess whether a hotspot
+/// join is needed -- Android's `HotspotInfo` reply tells us.
 async fn do_send(
-    bt: &mut BtControl,
-    addr: Address,
+    ctrl: &mut ControlChannel,
     path: &Path,
     ui_tx: &mpsc::UnboundedSender<UiEvent>,
     mut cancel_rx: watch::Receiver<bool>,
 ) -> Result<()> {
-    let _ = ui_tx.send(UiEvent::Status("Connecting over Bluetooth...".into()));
-    let raw_stream = tokio::select! {
-        _ = cancel_rx.changed() => return Err(anyhow!("transfer cancelled")),
-        result = bt.connect(addr) => result?,
-    };
-    let mut ctrl = ControlChannel::new(raw_stream);
-
     let size = tokio::fs::metadata(path).await?.len();
     let sha256 = tokio::select! {
         _ = cancel_rx.changed() => return Err(anyhow!("transfer cancelled")),
@@ -240,21 +387,14 @@ async fn do_send(
     let mut key = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut key);
 
-    // Fast-path check: are we already network-reachable?
-    let my_ip = wifi::current_default_iface_ip().await.ok().flatten();
-    let listener = TcpListener::bind(("0.0.0.0", TRANSFER_PORT)).await?;
-
     let offer = ControlMsg::SendOffer {
         session_id: session_id.clone(),
         filename,
         size,
-        sha256: sha256.clone(),
-        endpoint: Endpoint {
-            ip: my_ip.map(|ip| ip.to_string()),
-            port: TRANSFER_PORT,
-        },
+        sha256,
         key,
     };
+    let _ = ui_tx.send(UiEvent::Status("Sending offer...".into()));
     tokio::select! {
         _ = cancel_rx.changed() => return Err(anyhow!("transfer cancelled")),
         result = ctrl.send(&offer) => result?,
@@ -265,43 +405,90 @@ async fn do_send(
         _ = cancel_rx.changed() => return Err(anyhow!("transfer cancelled")),
         result = ctrl.recv() => result?,
     };
-    match reply {
-        ControlMsg::Accept { .. } => {}
+    match &reply {
+        ControlMsg::Accept { session_id: sid } if *sid == session_id => {}
         ControlMsg::Reject { reason, .. } => return Err(anyhow!("rejected by phone: {reason}")),
         other => return Err(anyhow!("unexpected reply: {other:?}")),
     }
 
-    // Race: either the phone connects straight to our existing IP (fast
-    // path), or it couldn't and tells us about its hotspot instead
-    // (fallback). Whichever happens first tells us which path we're on.
-    let (stream, hotspot_ssid, restore_to) = tokio::select! {
+    // Android always replies with its own receiving endpoint next, whether
+    // or not it had to stand up a fresh hotspot for it.
+    let hotspot_msg = tokio::select! {
         _ = cancel_rx.changed() => return Err(anyhow!("transfer cancelled")),
-        accepted = listener.accept() => {
-            let (s, _) = accepted?;
-            (s, None, None)
-        }
-        msg = ctrl.recv() => {
-            match msg? {
-                ControlMsg::HotspotInfo { ssid, password, endpoint, .. } => {
-                    let _ = ui_tx.send(UiEvent::Status(format!("Joining hotspot {ssid}...")));
-                    let restore = wifi::snapshot_active_connection().await.ok().flatten();
-                    tokio::select! {
-                        _ = cancel_rx.changed() => return Err(anyhow!("transfer cancelled")),
-                        result = wifi::connect_to_hotspot(&ssid, &password) => result?,
-                    }
-                    let ip = endpoint.ip.ok_or_else(|| anyhow!("hotspot info missing IP"))?;
-                    let s = tokio::select! {
-                        _ = cancel_rx.changed() => return Err(anyhow!("transfer cancelled")),
-                        result = TcpStream::connect((ip.as_str(), endpoint.port)) => result?,
-                    };
-                    (s, Some(ssid), restore)
-                }
-                other => return Err(anyhow!("unexpected message while waiting for connection: {other:?}")),
-            }
+        result = ctrl.recv() => result?,
+    };
+    let (ssid, password, endpoint) = match hotspot_msg {
+        ControlMsg::HotspotInfo {
+            session_id: sid,
+            ssid,
+            password,
+            endpoint,
+            ..
+        } if sid == session_id => (ssid, password, endpoint),
+        other => {
+            return Err(anyhow!(
+                "unexpected message while waiting for hotspot info: {other:?}"
+            ))
         }
     };
 
+    let mut joined_new_profile: Option<String> = None;
+    let mut snapshot: Option<wifi::NetworkSnapshot> = None;
+
+    let already_reachable =
+        wifi::endpoint_reachable(&endpoint.ip, endpoint.port, REACHABILITY_TIMEOUT).await;
+
+    if !already_reachable {
+        match (ssid, password) {
+            (Some(ssid), Some(password)) => {
+                let _ = ui_tx.send(UiEvent::Status(format!("Joining {ssid}...")));
+                snapshot = wifi::snapshot().await.ok();
+                if !wifi::radio_enabled().await.unwrap_or(true) {
+                    tokio::select! {
+                        _ = cancel_rx.changed() => return Err(anyhow!("transfer cancelled")),
+                        result = wifi::enable_radio() => result?,
+                    }
+                }
+                let created = tokio::select! {
+                    _ = cancel_rx.changed() => return Err(anyhow!("transfer cancelled")),
+                    result = wifi::connect_to_hotspot(&ssid, &password) => result?,
+                };
+                if created {
+                    joined_new_profile = Some(ssid);
+                }
+                tokio::select! {
+                    _ = cancel_rx.changed() => return Err(anyhow!("transfer cancelled")),
+                    result = wifi::wait_until_connected(HOTSPOT_JOIN_TIMEOUT) => { result?; }
+                }
+            }
+            _ => {
+                return Err(anyhow!(
+                    "phone's endpoint {}:{} is not reachable and no hotspot credentials were provided",
+                    endpoint.ip,
+                    endpoint.port
+                ));
+            }
+        }
+    }
+
+    if !wifi::endpoint_reachable(&endpoint.ip, endpoint.port, REACHABILITY_TIMEOUT).await {
+        if let Some(snap) = &snapshot {
+            wifi::restore(snap, joined_new_profile.as_deref()).await.ok();
+        }
+        return Err(anyhow!(
+            "phone's receiving endpoint {}:{} is still not reachable",
+            endpoint.ip,
+            endpoint.port
+        ));
+    }
+
     let _ = ui_tx.send(UiEvent::Status("Transferring...".into()));
+    let stream = tokio::select! {
+        _ = cancel_rx.changed() => return Err(anyhow!("transfer cancelled")),
+        result = TcpStream::connect((endpoint.ip.as_str(), endpoint.port)) => result
+            .with_context(|| format!("failed to connect to {}:{}", endpoint.ip, endpoint.port))?,
+    };
+
     let (ptx, mut prx) = mpsc::unbounded_channel();
     let ui_tx2 = ui_tx.clone();
     tokio::spawn(async move {
@@ -312,11 +499,8 @@ async fn do_send(
 
     let result = transfer::send_file(stream, key, path, ptx, cancel_rx).await;
 
-    if let Some(ssid) = hotspot_ssid {
-        wifi::disconnect_hotspot(&ssid).await.ok();
-        if let Some(name) = restore_to {
-            wifi::restore_connection(&name).await.ok();
-        }
+    if let Some(snap) = snapshot {
+        wifi::restore(&snap, joined_new_profile.as_deref()).await.ok();
     }
 
     match result {
@@ -347,115 +531,157 @@ async fn do_send(
     }
 }
 
-/// Handles a connection the phone initiated. Currently only implements the
-/// phone-pushes-a-file case (SendOffer); ReceiveRequest (phone pulling a
-/// file from Linux without the user picking it via this app's own UI) is
-/// intentionally left as a protocol stub for the future Android client to
-/// drive once there's a matching "pick a file to share back" affordance.
-async fn handle_incoming(
-    raw_stream: RfcommStream,
+/// Android -> Linux. Android is pushing a file at us; `msg` is the
+/// `ReceiveRequest` that triggered this. Mirrors `do_send`'s shape, but
+/// Linux now owns the endpoint it hands back, and may first need to join
+/// Android's hotspot (Android remains the hotspot owner in both
+/// directions -- Linux never stands up its own).
+async fn handle_receive_request(
+    ctrl: &mut ControlChannel,
+    msg: ControlMsg,
     ui_tx: &mpsc::UnboundedSender<UiEvent>,
     mut cancel_rx: watch::Receiver<bool>,
 ) -> Result<()> {
-    let mut ctrl = ControlChannel::new(raw_stream);
-
-    let message = tokio::select! {
-        _ = cancel_rx.changed() => return Err(anyhow!("transfer cancelled")),
-        result = ctrl.recv() => result?,
+    let ControlMsg::ReceiveRequest {
+        session_id,
+        filename,
+        size,
+        sha256,
+        key,
+        ssid,
+        password,
+        ..
+    } = msg
+    else {
+        return Err(anyhow!(
+            "handle_receive_request called with a non-ReceiveRequest message"
+        ));
     };
-    match message {
-        ControlMsg::SendOffer {
-            session_id,
-            filename,
-            size,
-            sha256,
-            endpoint,
-            key,
-        } => {
-            // MVP policy: auto-accept into the user's Downloads folder.
-            // Filenames are sanitized to a bare file name (no path
-            // components) to prevent path traversal into arbitrary
-            // destinations.
-            let safe_name = Path::new(&filename)
-                .file_name()
-                .filter(|name| !name.is_empty())
-                .ok_or_else(|| anyhow!("invalid filename in offer"))?
-                .to_string_lossy()
-                .to_string();
-            let dest_dir = dirs_next_downloads();
-            tokio::fs::create_dir_all(&dest_dir).await?;
-            let dest = dest_dir.join(safe_name);
 
-            let accept = ControlMsg::Accept {
-                session_id: session_id.clone(),
-            };
-            tokio::select! {
-                _ = cancel_rx.changed() => return Err(anyhow!("transfer cancelled")),
-                result = ctrl.send(&accept) => result?,
-            }
+    // Filenames are sanitized to a bare file name (no path components) to
+    // prevent path traversal into arbitrary destinations, and a colliding
+    // name is never silently overwritten.
+    let safe_name = Path::new(&filename)
+        .file_name()
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| anyhow!("invalid filename in request"))?
+        .to_string_lossy()
+        .to_string();
+    let dest_dir = dirs_next_downloads();
+    tokio::fs::create_dir_all(&dest_dir).await?;
+    let dest = unique_destination(&dest_dir, &safe_name).await;
 
-            let _ = ui_tx.send(UiEvent::Status(format!("Receiving {filename}...")));
+    // MVP policy: auto-accept (matches the original Linux-receiving
+    // behaviour). A future version could prompt via the UI here instead.
+    tokio::select! {
+        _ = cancel_rx.changed() => return Err(anyhow!("transfer cancelled")),
+        result = ctrl.send(&ControlMsg::Accept { session_id: session_id.clone() }) => result?,
+    }
 
-            // Try the fast path: connect straight to the sender's endpoint.
-            let stream = if let Some(ip) = endpoint.ip.clone() {
+    let mut joined_new_profile: Option<String> = None;
+    let mut snapshot: Option<wifi::NetworkSnapshot> = None;
+
+    let status = wifi::current_status().await.unwrap_or_default();
+    let already_on_target =
+        status.ip.is_some() && wifi::matches_registered_hotspot(&status, ssid.as_deref(), None);
+
+    if !already_on_target {
+        match (ssid, password) {
+            (Some(ssid), Some(password)) => {
+                let _ = ui_tx.send(UiEvent::Status(format!("Joining {ssid}...")));
+                snapshot = wifi::snapshot().await.ok();
+                if !wifi::radio_enabled().await.unwrap_or(true) {
+                    tokio::select! {
+                        _ = cancel_rx.changed() => return Err(anyhow!("transfer cancelled")),
+                        result = wifi::enable_radio() => result?,
+                    }
+                }
+                let created = tokio::select! {
+                    _ = cancel_rx.changed() => return Err(anyhow!("transfer cancelled")),
+                    result = wifi::connect_to_hotspot(&ssid, &password) => result?,
+                };
+                if created {
+                    joined_new_profile = Some(ssid);
+                }
                 tokio::select! {
                     _ = cancel_rx.changed() => return Err(anyhow!("transfer cancelled")),
-                    result = TcpStream::connect((ip.as_str(), endpoint.port)) => result.ok(),
-                }
-            } else {
-                None
-            };
-
-            let stream = match stream {
-                Some(s) => s,
-                None => {
-                    return Err(anyhow!(
-                        "sender was not directly reachable; hotspot fallback for \
-                         inbound transfers is implemented on the Android side \
-                         and not exercised by this Linux-only milestone"
-                    ));
-                }
-            };
-
-            let (ptx, mut prx) = mpsc::unbounded_channel();
-            let ui_tx2 = ui_tx.clone();
-            tokio::spawn(async move {
-                while let Some(p) = prx.recv().await {
-                    let _ = ui_tx2.send(UiEvent::Progress(p));
-                }
-            });
-
-            let result =
-                transfer::receive_file(stream, key, size, &sha256, &dest, ptx, cancel_rx).await;
-
-            match result {
-                Ok(()) => {
-                    ctrl.send(&ControlMsg::Done {
-                        session_id,
-                        ok: true,
-                        message: "ok".into(),
-                    })
-                    .await
-                    .ok();
-                    let _ = ui_tx.send(UiEvent::TransferFinished {
-                        ok: true,
-                        message: format!("Received {filename}"),
-                    });
-                    Ok(())
-                }
-                Err(e) => {
-                    ctrl.send(&ControlMsg::Done {
-                        session_id,
-                        ok: false,
-                        message: e.to_string(),
-                    })
-                    .await
-                    .ok();
-                    Err(e)
+                    result = wifi::wait_until_connected(HOTSPOT_JOIN_TIMEOUT) => { result?; }
                 }
             }
+            _ => {
+                return Err(anyhow!(
+                    "not connected to the phone's network and no hotspot credentials were offered"
+                ));
+            }
         }
-        other => Err(anyhow!("unexpected unsolicited message: {other:?}")),
+    }
+
+    let my_status = wifi::current_status().await?;
+    let my_ip = my_status
+        .ip
+        .ok_or_else(|| anyhow!("no local IPv4 address available to receive on"))?;
+
+    let listener = TcpListener::bind((my_ip, TRANSFER_PORT))
+        .await
+        .with_context(|| format!("failed to listen on {my_ip}:{TRANSFER_PORT}"))?;
+
+    let ready = ControlMsg::ReceiveReady {
+        session_id: session_id.clone(),
+        endpoint: Endpoint {
+            ip: my_ip.to_string(),
+            port: TRANSFER_PORT,
+        },
+    };
+    tokio::select! {
+        _ = cancel_rx.changed() => return Err(anyhow!("transfer cancelled")),
+        result = ctrl.send(&ready) => result?,
+    }
+
+    let _ = ui_tx.send(UiEvent::Status(format!("Receiving {filename}...")));
+    let (stream, _) = tokio::select! {
+        _ = cancel_rx.changed() => return Err(anyhow!("transfer cancelled")),
+        result = listener.accept() => result?,
+    };
+
+    let (ptx, mut prx) = mpsc::unbounded_channel();
+    let ui_tx2 = ui_tx.clone();
+    tokio::spawn(async move {
+        while let Some(p) = prx.recv().await {
+            let _ = ui_tx2.send(UiEvent::Progress(p));
+        }
+    });
+
+    let result = transfer::receive_file(stream, key, size, &sha256, &dest, ptx, cancel_rx).await;
+
+    if let Some(snap) = snapshot {
+        wifi::restore(&snap, joined_new_profile.as_deref()).await.ok();
+    }
+
+    match result {
+        Ok(()) => {
+            ctrl.send(&ControlMsg::Done {
+                session_id,
+                ok: true,
+                message: "ok".into(),
+            })
+            .await
+            .ok();
+            let _ = ui_tx.send(UiEvent::TransferFinished {
+                ok: true,
+                message: format!("Received {filename}"),
+            });
+            Ok(())
+        }
+        Err(e) => {
+            ctrl.send(&ControlMsg::Done {
+                session_id,
+                ok: false,
+                message: e.to_string(),
+            })
+            .await
+            .ok();
+            Err(e)
+        }
     }
 }
 

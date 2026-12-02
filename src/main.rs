@@ -1,7 +1,7 @@
 use gtk::prelude::*;
 use gtk::{
-    gdk, gio, glib, Application, ApplicationWindow, Box as GtkBox, Button, CssProvider, FileDialog,
-    HeaderBar, Image, Label, Orientation, ProgressBar, Window as GtkWindow,
+    gdk, gio, glib, Application, ApplicationWindow, Box as GtkBox, Button, CssProvider,
+    FileDialog, HeaderBar, Image, Label, Orientation, ProgressBar, Window as GtkWindow,
 };
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -259,7 +259,8 @@ fn build_ui(app: &Application) {
 
     // Drag-and-drop a file straight onto the drop zone.
     {
-        let drop_target = gtk::DropTarget::new(gdk::FileList::static_type(), gdk::DragAction::COPY);
+        let drop_target =
+            gtk::DropTarget::new(gdk::FileList::static_type(), gdk::DragAction::COPY);
         let dropzone_for_enter = dropzone.clone();
         drop_target.connect_enter(move |_, _, _| {
             dropzone_for_enter.add_css_class("drag-active");
@@ -334,6 +335,13 @@ fn build_ui(app: &Application) {
                 UiEvent::Progress(p) => {
                     progress_c.set_fraction(p);
                     percent_c.set_text(&format!("{:.0}%", (p * 100.0).clamp(0.0, 100.0)));
+                    // Covers incoming (Android-initiated) transfers too:
+                    // those never go through the Send button's click
+                    // handler, so this is the only reliable point at which
+                    // we know *some* transfer -- in either direction -- is
+                    // now actively moving bytes and should be cancellable.
+                    send_btn_c.set_sensitive(false);
+                    cancel_btn_c.set_sensitive(true);
                 }
                 UiEvent::Status(s) => {
                     status_c.remove_css_class("voltless-status-ok");

@@ -1,83 +1,295 @@
-//! All Wi-Fi management goes through `nmcli` subprocess calls, per the
-//! agreed trade-off: this is far less code than binding NetworkManager's
-//! D-Bus connection-settings API for what's a handful of narrow operations.
+//! All Wi-Fi management goes through `nmcli` (NetworkManager's CLI).
+//!
+//! Architecture reminder: in this application Android is ALWAYS the Wi-Fi
+//! hotspot and Linux is ALWAYS the client. Nothing in this file ever starts
+//! a Linux-side access point -- every function here either inspects the
+//! current connection or joins an existing network Android is hosting.
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use std::net::IpAddr;
+use std::time::Duration;
+use tokio::net::TcpStream;
 use tokio::process::Command;
 
-/// Returns the IPv4 address of the first non-loopback "connected" device, if
-/// any. Used for the fast path: if we're already network-reachable, skip the
-/// hotspot dance entirely.
-pub async fn current_default_iface_ip() -> Result<Option<IpAddr>> {
-    let out = Command::new("nmcli")
-        .args(["-t", "-f", "DEVICE,STATE,TYPE", "device"])
-        .output()
-        .await?;
-    let text = String::from_utf8_lossy(&out.stdout);
+/// A snapshot of "what is Linux's Wi-Fi doing right now", rich enough to
+/// tell a merely-up connection apart from one that's actually the
+/// registered Android hotspot.
+#[derive(Debug, Clone, Default)]
+pub struct WifiStatus {
+    pub enabled: bool,
+    pub iface: Option<String>,
+    pub connection_name: Option<String>,
+    pub ssid: Option<String>,
+    pub bssid: Option<String>,
+    pub ip: Option<IpAddr>,
+}
 
-    for line in text.lines() {
-        let parts: Vec<&str> = line.split(':').collect();
-        if parts.len() >= 3 && parts[1] == "connected" && parts[2] != "loopback" {
-            if let Some(ip) = device_ipv4(parts[0]).await? {
-                return Ok(Some(ip));
+/// What to restore once a temporary hotspot join is torn down.
+#[derive(Debug, Clone)]
+pub struct NetworkSnapshot {
+    pub radio_was_enabled: bool,
+    pub previous_connection: Option<String>,
+}
+
+/// Splits one line of `nmcli -t` terse output on unescaped `:`. nmcli
+/// backslash-escapes literal `:` characters that occur inside a field value
+/// (notably inside a BSSID, which is itself colon-separated), so a naive
+/// `line.split(':')` would shred a MAC address into six bogus fields.
+fn split_terse(line: &str) -> Vec<String> {
+    let mut fields = Vec::new();
+    let mut current = String::new();
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                if let Some(next) = chars.next() {
+                    current.push(next);
+                }
             }
+            ':' => fields.push(std::mem::take(&mut current)),
+            other => current.push(other),
+        }
+    }
+    fields.push(current);
+    fields
+}
+
+/// Whether NetworkManager reports the Wi-Fi radio as enabled.
+pub async fn radio_enabled() -> Result<bool> {
+    let out = Command::new("nmcli")
+        .args(["-t", "-f", "WIFI", "radio"])
+        .output()
+        .await
+        .context("failed to invoke nmcli")?;
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .eq_ignore_ascii_case("enabled"))
+}
+
+/// Turns the Wi-Fi radio on and waits for NetworkManager to confirm it.
+pub async fn enable_radio() -> Result<()> {
+    let status = Command::new("nmcli")
+        .args(["radio", "wifi", "on"])
+        .status()
+        .await
+        .context("failed to invoke nmcli")?;
+    if !status.success() {
+        return Err(anyhow!("nmcli failed to enable the Wi-Fi radio"));
+    }
+    for _ in 0..20 {
+        if radio_enabled().await.unwrap_or(false) {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    Err(anyhow!("Wi-Fi radio did not report enabled in time"))
+}
+
+/// First device nmcli reports as a connected Wi-Fi adapter, if any.
+async fn connected_wifi_iface() -> Result<Option<String>> {
+    let out = Command::new("nmcli")
+        .args(["-t", "-f", "DEVICE,TYPE,STATE", "device"])
+        .output()
+        .await
+        .context("failed to invoke nmcli")?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        let fields = split_terse(line);
+        if fields.len() >= 3 && fields[1] == "wifi" && fields[2].starts_with("100") {
+            return Ok(Some(fields[0].clone()));
         }
     }
     Ok(None)
 }
 
-async fn device_ipv4(device: &str) -> Result<Option<IpAddr>> {
-    let out = Command::new("nmcli")
-        .args(["-t", "-f", "IP4.ADDRESS", "device", "show", device])
-        .output()
-        .await?;
-    let text = String::from_utf8_lossy(&out.stdout);
+/// Full picture of the current Wi-Fi connection: interface, NetworkManager
+/// connection name, associated SSID/BSSID, and assigned IPv4 address.
+/// Returns a mostly-empty [`WifiStatus`] (rather than erroring) whenever the
+/// radio is off or nothing is connected, since both are routine states the
+/// caller needs to branch on, not failures.
+pub async fn current_status() -> Result<WifiStatus> {
+    let enabled = radio_enabled().await.unwrap_or(false);
+    if !enabled {
+        return Ok(WifiStatus::default());
+    }
 
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("IP4.ADDRESS[1]:") {
+    let Some(iface) = connected_wifi_iface().await? else {
+        return Ok(WifiStatus {
+            enabled: true,
+            ..Default::default()
+        });
+    };
+
+    let mut connection_name = None;
+    let mut ip = None;
+    let out = Command::new("nmcli")
+        .args([
+            "-t",
+            "-f",
+            "GENERAL.CONNECTION,IP4.ADDRESS",
+            "device",
+            "show",
+            &iface,
+        ])
+        .output()
+        .await
+        .context("failed to invoke nmcli")?;
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        if let Some(rest) = line.strip_prefix("GENERAL.CONNECTION:") {
+            if rest != "--" && !rest.is_empty() {
+                connection_name = Some(rest.to_string());
+            }
+        } else if let Some(rest) = line.strip_prefix("IP4.ADDRESS[1]:") {
             let ip_str = rest.split('/').next().unwrap_or("");
-            if let Ok(ip) = ip_str.parse::<IpAddr>() {
-                return Ok(Some(ip));
-            }
+            ip = ip_str.parse::<IpAddr>().ok();
         }
     }
-    Ok(None)
+
+    let mut ssid = None;
+    let mut bssid = None;
+    let ap_out = Command::new("nmcli")
+        .args([
+            "-t",
+            "-f",
+            "ACTIVE,SSID,BSSID",
+            "device",
+            "wifi",
+            "list",
+            "ifname",
+            &iface,
+        ])
+        .output()
+        .await
+        .context("failed to invoke nmcli")?;
+    for line in String::from_utf8_lossy(&ap_out.stdout).lines() {
+        let fields = split_terse(line);
+        if fields.len() >= 3 && fields[0] == "yes" {
+            ssid = Some(fields[1].clone());
+            bssid = Some(fields[2].clone());
+            break;
+        }
+    }
+
+    Ok(WifiStatus {
+        enabled: true,
+        iface: Some(iface),
+        connection_name,
+        ssid,
+        bssid,
+        ip,
+    })
 }
 
-/// Name of whatever connection is currently active, so it can be restored
-/// after a temporary hotspot join. `None` if nothing was active (matches
-/// your current setup with no home Wi-Fi).
-pub async fn snapshot_active_connection() -> Result<Option<String>> {
+/// Hint-only comparison: SSID/BSSID identify which network this is, they
+/// are never treated as an authentication credential.
+pub fn matches_registered_hotspot(
+    status: &WifiStatus,
+    registered_ssid: Option<&str>,
+    registered_bssid: Option<&str>,
+) -> bool {
+    if let (Some(want), Some(have)) = (registered_bssid, status.bssid.as_deref()) {
+        return want.eq_ignore_ascii_case(have);
+    }
+    if let (Some(want), Some(have)) = (registered_ssid, status.ssid.as_deref()) {
+        return want == have;
+    }
+    false
+}
+
+/// Opens (and immediately drops) a TCP connection to `ip:port` as a
+/// liveness probe, used before committing to a "fast path, no hotspot
+/// needed" decision.
+pub async fn endpoint_reachable(ip: &str, port: u16, timeout: Duration) -> bool {
+    matches!(
+        tokio::time::timeout(timeout, TcpStream::connect((ip, port))).await,
+        Ok(Ok(_))
+    )
+}
+
+/// Records enough of the current network state to restore it later.
+pub async fn snapshot() -> Result<NetworkSnapshot> {
+    Ok(NetworkSnapshot {
+        radio_was_enabled: radio_enabled().await.unwrap_or(true),
+        previous_connection: active_connection_name().await.unwrap_or(None),
+    })
+}
+
+/// Name of whatever connection is currently active (loopback excluded).
+async fn active_connection_name() -> Result<Option<String>> {
     let out = Command::new("nmcli")
         .args(["-t", "-f", "NAME,TYPE", "connection", "show", "--active"])
         .output()
-        .await?;
-    let text = String::from_utf8_lossy(&out.stdout);
-
-    for line in text.lines() {
-        let parts: Vec<&str> = line.split(':').collect();
-        if parts.len() >= 2 && parts[1] != "loopback" {
-            return Ok(Some(parts[0].to_string()));
+        .await
+        .context("failed to invoke nmcli")?;
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let fields = split_terse(line);
+        if fields.len() >= 2 && fields[1] != "loopback" {
+            return Ok(Some(fields[0].clone()));
         }
     }
     Ok(None)
 }
 
-pub async fn connect_to_hotspot(ssid: &str, password: &str) -> Result<()> {
+async fn connection_profile_exists(name: &str) -> Result<bool> {
+    let out = Command::new("nmcli")
+        .args(["-t", "-f", "NAME", "connection", "show"])
+        .output()
+        .await
+        .context("failed to invoke nmcli")?;
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .any(|l| l == name))
+}
+
+/// Joins the Android hotspot, returning `true` if nmcli had to create a
+/// brand-new connection profile to do so (meaning it's ours to clean up
+/// afterward) or `false` if it reused an existing, user-owned profile
+/// (meaning we must leave it alone when we're done).
+pub async fn connect_to_hotspot(ssid: &str, password: &str) -> Result<bool> {
+    // Fail safe: if we can't tell whether the profile already existed,
+    // assume it did, so a lookup failure never causes us to delete
+    // something the user created.
+    let existed_before = connection_profile_exists(ssid).await.unwrap_or(true);
     let status = Command::new("nmcli")
         .args(["device", "wifi", "connect", ssid, "password", password])
         .status()
-        .await?;
+        .await
+        .context("failed to invoke nmcli")?;
     if !status.success() {
-        return Err(anyhow!("nmcli failed to join hotspot '{ssid}'"));
+        return Err(anyhow!(
+            "nmcli failed to join hotspot '{ssid}' (wrong password, out of range, or timed out)"
+        ));
     }
-    Ok(())
+    Ok(!existed_before)
 }
 
-/// Removes the temporary connection profile nmcli created for the hotspot
-/// join (nmcli names it after the SSID by default).
-pub async fn disconnect_hotspot(ssid: &str) -> Result<()> {
+/// Polls [`current_status`] until it reports an IPv4 address or `timeout`
+/// elapses.
+pub async fn wait_until_connected(timeout: Duration) -> Result<WifiStatus> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let status = current_status().await?;
+        if status.ip.is_some() {
+            return Ok(status);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(anyhow!(
+                "timed out waiting for an IP address from the hotspot"
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+}
+
+/// Removes the connection profile nmcli created for a temporary hotspot
+/// join (nmcli names new profiles after the SSID). Only ever called for a
+/// profile Voltless itself created -- see [`connect_to_hotspot`]'s return
+/// value.
+async fn disconnect_hotspot(ssid: &str) -> Result<()> {
+    let _ = Command::new("nmcli")
+        .args(["connection", "down", ssid])
+        .status()
+        .await;
     let _ = Command::new("nmcli")
         .args(["connection", "delete", ssid])
         .status()
@@ -85,10 +297,37 @@ pub async fn disconnect_hotspot(ssid: &str) -> Result<()> {
     Ok(())
 }
 
-pub async fn restore_connection(name: &str) -> Result<()> {
+async fn restore_connection(name: &str) -> Result<()> {
     let _ = Command::new("nmcli")
         .args(["connection", "up", name])
         .status()
         .await;
+    Ok(())
+}
+
+/// Tears down a temporary hotspot join and restores whatever Linux was
+/// doing beforehand. Only ever touches state Voltless itself created or
+/// changed:
+/// - `created_profile`, if `Some`, is deleted (it only exists if
+///   [`connect_to_hotspot`] reported creating it).
+/// - If there was a previous active connection, it's reactivated.
+/// - Otherwise, if Wi-Fi was off before, it's turned back off.
+/// - An existing NetworkManager profile that was merely reused is never
+///   deleted, and a connection the user switched to mid-transfer is never
+///   clobbered by an older snapshot.
+pub async fn restore(snapshot: &NetworkSnapshot, created_profile: Option<&str>) -> Result<()> {
+    if let Some(ssid) = created_profile {
+        disconnect_hotspot(ssid).await.ok();
+    }
+    match &snapshot.previous_connection {
+        Some(name) => {
+            restore_connection(name).await.ok();
+        }
+        None => {
+            if !snapshot.radio_was_enabled {
+                let _ = Command::new("nmcli").args(["radio", "wifi", "off"]).status().await;
+            }
+        }
+    }
     Ok(())
 }
