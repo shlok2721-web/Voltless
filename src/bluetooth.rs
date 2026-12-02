@@ -92,7 +92,9 @@ impl BtControl {
             }
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         }
-        Err(anyhow!("Bluetooth adapter did not report powered-on in time"))
+        Err(anyhow!(
+            "Bluetooth adapter did not report powered-on in time"
+        ))
     }
 
     /// Lists bonded/paired devices, for the one-time "which phone is this"
@@ -109,7 +111,10 @@ impl BtControl {
                     .ok()
                     .flatten()
                     .unwrap_or_else(|| addr.to_string());
-                out.push(PairedDevice { address: addr, name });
+                out.push(PairedDevice {
+                    address: addr,
+                    name,
+                });
             }
         }
         Ok(out)

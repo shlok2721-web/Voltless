@@ -325,7 +325,10 @@ pub async fn restore(snapshot: &NetworkSnapshot, created_profile: Option<&str>) 
         }
         None => {
             if !snapshot.radio_was_enabled {
-                let _ = Command::new("nmcli").args(["radio", "wifi", "off"]).status().await;
+                let _ = Command::new("nmcli")
+                    .args(["radio", "wifi", "off"])
+                    .status()
+                    .await;
             }
         }
     }

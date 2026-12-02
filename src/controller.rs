@@ -473,7 +473,9 @@ async fn do_send(
 
     if !wifi::endpoint_reachable(&endpoint.ip, endpoint.port, REACHABILITY_TIMEOUT).await {
         if let Some(snap) = &snapshot {
-            wifi::restore(snap, joined_new_profile.as_deref()).await.ok();
+            wifi::restore(snap, joined_new_profile.as_deref())
+                .await
+                .ok();
         }
         return Err(anyhow!(
             "phone's receiving endpoint {}:{} is still not reachable",
@@ -500,7 +502,9 @@ async fn do_send(
     let result = transfer::send_file(stream, key, path, ptx, cancel_rx).await;
 
     if let Some(snap) = snapshot {
-        wifi::restore(&snap, joined_new_profile.as_deref()).await.ok();
+        wifi::restore(&snap, joined_new_profile.as_deref())
+            .await
+            .ok();
     }
 
     match result {
@@ -654,7 +658,9 @@ async fn handle_receive_request(
     let result = transfer::receive_file(stream, key, size, &sha256, &dest, ptx, cancel_rx).await;
 
     if let Some(snap) = snapshot {
-        wifi::restore(&snap, joined_new_profile.as_deref()).await.ok();
+        wifi::restore(&snap, joined_new_profile.as_deref())
+            .await
+            .ok();
     }
 
     match result {
