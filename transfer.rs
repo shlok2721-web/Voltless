@@ -1,0 +1,168 @@
+//! Streams a file over an already-connected TCP socket, encrypting each
+//! chunk with ChaCha20-Poly1305 using a key that only ever traveled over the
+//! Bluetooth control channel (see protocol.rs). Never loads the whole file
+//! into memory.
+//!
+//! Nonce construction: nonce = [8-byte little-endian counter][3 zero bytes]
+//! [1 direction byte]. The direction byte (0 or 1) keeps the uploader's and
+//! downloader's frames in disjoint nonce spaces even though both sides use
+//! the SAME symmetric key — without it, frame #0 from the sender and the
+//! single ack frame from the receiver would reuse nonce 0 under the same
+//! key, which breaks ChaCha20-Poly1305's security guarantees.
+
+use anyhow::{anyhow, Result};
+use chacha20poly1305::aead::{generic_array::GenericArray, Aead, KeyInit};
+use chacha20poly1305::ChaCha20Poly1305;
+use sha2::{Digest, Sha256};
+use std::path::Path;
+use tokio::fs::File;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::{mpsc, watch};
+
+const CHUNK: usize = 64 * 1024;
+const DIR_UPLOADER: u8 = 1; // whoever is pushing file bytes
+const DIR_DOWNLOADER: u8 = 0; // whoever sends the single ack frame
+
+fn cipher_from_key(key: &[u8; 32]) -> ChaCha20Poly1305 {
+    ChaCha20Poly1305::new(GenericArray::from_slice(key))
+}
+
+fn make_nonce(counter: u64, direction: u8) -> [u8; 12] {
+    let mut n = [0u8; 12];
+    n[..8].copy_from_slice(&counter.to_le_bytes());
+    n[11] = direction;
+    n
+}
+
+async fn write_frame(
+    stream: &mut TcpStream,
+    cipher: &ChaCha20Poly1305,
+    counter: &mut u64,
+    direction: u8,
+    plaintext: &[u8],
+) -> Result<()> {
+    let nonce_bytes = make_nonce(*counter, direction);
+    *counter += 1;
+    let nonce = GenericArray::from_slice(&nonce_bytes);
+    let ct = cipher
+        .encrypt(nonce, plaintext)
+        .map_err(|_| anyhow!("encryption failed"))?;
+    stream.write_all(&(ct.len() as u32).to_be_bytes()).await?;
+    stream.write_all(&ct).await?;
+    Ok(())
+}
+
+async fn read_frame(
+    stream: &mut TcpStream,
+    cipher: &ChaCha20Poly1305,
+    counter: &mut u64,
+    direction: u8,
+) -> Result<Vec<u8>> {
+    let mut len_buf = [0u8; 4];
+    stream.read_exact(&mut len_buf).await?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+
+    let mut buf = vec![0u8; len];
+    stream.read_exact(&mut buf).await?;
+
+    let nonce_bytes = make_nonce(*counter, direction);
+    *counter += 1;
+    let nonce = GenericArray::from_slice(&nonce_bytes);
+    cipher
+        .decrypt(nonce, buf.as_ref())
+        .map_err(|_| anyhow!("decryption/authentication failed (wrong key or tampered data)"))
+}
+
+/// Push `path`'s contents to `stream`, then wait for the receiver's SHA-256
+/// ack and confirm it matches what we actually sent.
+pub async fn send_file(
+    mut stream: TcpStream,
+    key: [u8; 32],
+    path: &Path,
+    progress: mpsc::UnboundedSender<f64>,
+    mut cancel: watch::Receiver<bool>,
+) -> Result<()> {
+    let cipher = cipher_from_key(&key);
+    let mut out_ctr = 0u64;
+    let mut in_ctr = 0u64;
+
+    let mut file = File::open(path).await?;
+    let size = file.metadata().await?.len().max(1);
+
+    let mut hasher = Sha256::new();
+    let mut sent: u64 = 0;
+    let mut buf = vec![0u8; CHUNK];
+
+    loop {
+        if *cancel.borrow() {
+            return Err(anyhow!("transfer cancelled"));
+        }
+        let n = file.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        write_frame(&mut stream, &cipher, &mut out_ctr, DIR_UPLOADER, &buf[..n]).await?;
+        sent += n as u64;
+        let _ = progress.send(sent as f64 / size as f64);
+    }
+    // Empty frame marks end-of-file.
+    write_frame(&mut stream, &cipher, &mut out_ctr, DIR_UPLOADER, b"").await?;
+
+    let ack = read_frame(&mut stream, &cipher, &mut in_ctr, DIR_DOWNLOADER).await?;
+    let ack_hex = String::from_utf8_lossy(&ack).to_string();
+    let our_hex = hex::encode(hasher.finalize());
+    if ack_hex != our_hex {
+        return Err(anyhow!(
+            "integrity check failed: receiver computed {ack_hex}, sender computed {our_hex}"
+        ));
+    }
+    Ok(())
+}
+
+/// Receive a file into `dest`, verifying it against `expected_sha256`, then
+/// send back our own computed hash as an ack frame.
+pub async fn receive_file(
+    mut stream: TcpStream,
+    key: [u8; 32],
+    expected_size: u64,
+    expected_sha256: &str,
+    dest: &Path,
+    progress: mpsc::UnboundedSender<f64>,
+    mut cancel: watch::Receiver<bool>,
+) -> Result<()> {
+    let cipher = cipher_from_key(&key);
+    let mut out_ctr = 0u64;
+    let mut in_ctr = 0u64;
+
+    let mut file = File::create(dest).await?;
+    let mut hasher = Sha256::new();
+    let mut received: u64 = 0;
+    let size = expected_size.max(1);
+
+    loop {
+        if *cancel.borrow() {
+            return Err(anyhow!("transfer cancelled"));
+        }
+        let chunk = read_frame(&mut stream, &cipher, &mut in_ctr, DIR_UPLOADER).await?;
+        if chunk.is_empty() {
+            break;
+        }
+        hasher.update(&chunk);
+        file.write_all(&chunk).await?;
+        received += chunk.len() as u64;
+        let _ = progress.send(received as f64 / size as f64);
+    }
+    file.flush().await?;
+
+    let our_hex = hex::encode(hasher.finalize());
+    write_frame(&mut stream, &cipher, &mut out_ctr, DIR_DOWNLOADER, our_hex.as_bytes()).await?;
+
+    if our_hex != expected_sha256 {
+        return Err(anyhow!(
+            "integrity check failed: expected {expected_sha256}, got {our_hex}"
+        ));
+    }
+    Ok(())
+}

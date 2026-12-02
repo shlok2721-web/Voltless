@@ -1,0 +1,28 @@
+[package]
+name = "airdrop-lan"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+# UI. v4_10 is the minimum GTK feature flag we need (gtk::FileDialog landed in 4.10).
+gtk = { package = "gtk4", version = "0.9", features = ["v4_10"] }
+glib = "0.20"
+
+# Async runtime shared by Bluetooth, network and file I/O.
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "fs", "sync", "time", "process"] }
+
+# BlueZ D-Bus bindings: adapter/device management + RFCOMM profile sockets.
+bluer = { version = "0.17", features = ["rfcomm"] }
+
+# Secret Service (GNOME Keyring) client, pure Rust, no libsecret FFI needed.
+secret-service = { version = "4", features = ["rt-tokio-crypto-rust"] }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+rand = "0.8"
+chacha20poly1305 = "0.10"
+anyhow = "1"
+futures = "0.3"
+uuid = { version = "1", features = ["v4"] }
+hex = "0.4"
