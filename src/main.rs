@@ -1,7 +1,7 @@
 use gtk::prelude::*;
 use gtk::{
-    gdk, gio, glib, Application, ApplicationWindow, Box as GtkBox, Button, CssProvider, FileDialog,
-    HeaderBar, Image, Label, Orientation, ProgressBar, Window as GtkWindow,
+    gdk, gio, glib, Application, ApplicationWindow, Box as GtkBox, Button, CssProvider,
+    FileDialog, HeaderBar, Image, Label, Orientation, ProgressBar, Window as GtkWindow,
 };
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -259,7 +259,8 @@ fn build_ui(app: &Application) {
 
     // Drag-and-drop a file straight onto the drop zone.
     {
-        let drop_target = gtk::DropTarget::new(gdk::FileList::static_type(), gdk::DragAction::COPY);
+        let drop_target =
+            gtk::DropTarget::new(gdk::FileList::static_type(), gdk::DragAction::COPY);
         let dropzone_for_enter = dropzone.clone();
         drop_target.connect_enter(move |_, _, _| {
             dropzone_for_enter.add_css_class("drag-active");
@@ -328,7 +329,7 @@ fn build_ui(app: &Application) {
         while let Some(event) = ui_rx.recv().await {
             match event {
                 UiEvent::DeviceStatus(s) => {
-                    device_icon_c.set_from_icon_name(Some(status_icon_name(&s)));
+                    device_icon_c.set_icon_name(Some(status_icon_name(&s)));
                     device_c.set_text(&s);
                 }
                 UiEvent::Progress(p) => {
