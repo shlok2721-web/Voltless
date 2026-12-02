@@ -24,14 +24,6 @@ jobs:
           java-version: '17'
           cache: gradle
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-        with:
-          packages: |
-            platform-tools
-            platforms;android-35
-            build-tools;35.0.0
-
       - name: Cache Android SDK
         uses: actions/cache@v4
         with:
@@ -39,15 +31,17 @@ jobs:
             ${{ env.ANDROID_HOME }}/platforms
             ${{ env.ANDROID_HOME }}/build-tools
             ${{ env.ANDROID_HOME }}/platform-tools
-          key: android-sdk-${{ runner.os }}-35-35.0.0
-          restore-keys: |
-            android-sdk-${{ runner.os }}-
+          key: android-sdk-${{ runner.os }}-android35-build35.0.0-v1
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platform-tools platforms;android-35 build-tools;35.0.0"
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
-          cache-cleanup: on-success
 
       - name: Build release APK
         run: gradle assembleRelease --build-cache --parallel --stacktrace
