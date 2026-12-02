@@ -1,7 +1,7 @@
 use gtk::prelude::*;
 use gtk::{
-    glib, Application, ApplicationWindow, Box as GtkBox, Button, Dialog, FileDialog, Label,
-    Orientation, ProgressBar, ResponseType,
+    glib, Application, ApplicationWindow, Box as GtkBox, Button, FileDialog, Label, Orientation,
+    ProgressBar, Window as GtkWindow,
 };
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -112,12 +112,13 @@ fn build_ui(app: &Application) {
         let cmd_tx = cmd_tx.clone();
         let selected_file = selected_file.clone();
         let send_btn = send_btn.clone();
+        let send_btn_for_callback = send_btn.clone();
         let cancel_btn = cancel_btn.clone();
         send_btn.connect_clicked(move |_| {
             let path = selected_file.borrow().clone();
             if let Some(path) = path {
                 let _ = cmd_tx.send(AppCommand::SendFile(path));
-                send_btn.set_sensitive(false);
+                send_btn_for_callback.set_sensitive(false);
                 cancel_btn.set_sensitive(true);
             }
         });
@@ -164,14 +165,14 @@ fn build_ui(app: &Application) {
 }
 
 fn open_settings_dialog(parent: &ApplicationWindow, cmd_tx: mpsc::UnboundedSender<AppCommand>) {
-    let dialog = Dialog::builder()
+    // GtkDialog was deprecated in GTK 4.10; use a modal GtkWindow instead.
+    let settings_window = GtkWindow::builder()
         .title("Settings")
         .transient_for(parent)
         .modal(true)
         .default_width(320)
         .build();
 
-    let content = dialog.content_area();
     let box_ = GtkBox::new(Orientation::Vertical, 8);
     box_.set_margin_top(12);
     box_.set_margin_bottom(12);
@@ -184,11 +185,11 @@ fn open_settings_dialog(parent: &ApplicationWindow, cmd_tx: mpsc::UnboundedSende
 
     let reconnect_btn = Button::with_label("Reconnect");
     let forget_btn = Button::with_label("Forget Device");
+    let close_btn = Button::with_label("Close");
     box_.append(&reconnect_btn);
     box_.append(&forget_btn);
-
-    content.append(&box_);
-    dialog.add_button("Close", ResponseType::Close);
+    box_.append(&close_btn);
+    settings_window.set_child(Some(&box_));
 
     {
         let cmd_tx = cmd_tx.clone();
@@ -202,8 +203,12 @@ fn open_settings_dialog(parent: &ApplicationWindow, cmd_tx: mpsc::UnboundedSende
             let _ = cmd_tx.send(AppCommand::Forget);
         });
     }
-    dialog.connect_response(|d, _| d.close());
-    dialog.present();
+    {
+        let settings_window = settings_window.clone();
+        close_btn.connect_clicked(move |_| settings_window.close());
+    }
+
+    settings_window.present();
 }
 
 fn human_size(bytes: u64) -> String {
