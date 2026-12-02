@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="vl_bg_light">#FFF5F7FB</color>
+    <color name="vl_bg_dark">#FF0C1016</color>
+    <color name="vl_icon_bg">#FF0C1016</color>
+    <color name="vl_icon_fg">#FF8AB4FF</color>
+</resources>

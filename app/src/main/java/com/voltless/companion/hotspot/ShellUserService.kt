@@ -1,0 +1,373 @@
+package com.voltless.companion.hotspot
+
+import android.content.Context
+import java.io.ByteArrayOutputStream
+import android.os.Handler
+import android.os.HandlerThread
+import java.lang.reflect.InvocationHandler
+import java.lang.reflect.Proxy
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executor
+import java.util.concurrent.TimeUnit
+
+/**
+ * Runs inside Shizuku's UserService process as shell UID (normally 2000).
+ * The hotspot start/stop logic below is carried over unchanged from the ConnectTimer project
+ * (ITetheringConnector -> TetheringManager -> IWifiManager.stopSoftAp -> cmd wifi stop-softap),
+ * and always verifies the real SoftAP state before reporting success.
+ */
+class ShellUserService : ICommandService.Stub() {
+
+    override fun setHotspot(enabled: Boolean): String = setHotspotInternal(enabled)
+
+    override fun getHotspotState(): Int = readHotspotState()
+
+    /** Reads the SoftAP configuration the system will use, so SSID/passphrase are never hard-coded. */
+    override fun getHotspotConfig(): String {
+        return try {
+            val wifi = getSystemService("wifi", "android.net.wifi.IWifiManager\$Stub")
+            var cfg: Any? = null
+            var failure: Throwable? = null
+            for (name in arrayOf("getSoftApConfiguration", "getWifiApConfiguration")) {
+                val m = wifi.javaClass.methods.firstOrNull { it.name == name && it.parameterTypes.isEmpty() } ?: continue
+                try {
+                    m.isAccessible = true
+                    cfg = m.invoke(wifi)
+                    if (cfg != null) break
+                } catch (t: Throwable) { failure = t }
+            }
+            val config: Any = cfg
+                ?: return "FAILED: no readable SoftAP configuration" + (failure?.let { " (${controlError(it)})" } ?: "")
+            fun str(method: String, field: String): String? =
+                runCatching { config.javaClass.getMethod(method).invoke(config) as? String }.getOrNull()
+                    ?: runCatching { config.javaClass.getField(field).get(config) as? String }.getOrNull()
+            val ssid = str("getSsid", "SSID")?.trim('"')
+            val pass = str("getPassphrase", "preSharedKey")?.trim('"') ?: ""
+            val sec = runCatching { config.javaClass.getMethod("getSecurityType").invoke(config) as Int }.getOrNull() ?: -1
+            if (ssid.isNullOrBlank()) return "FAILED: SoftAP configuration has no SSID"
+            org.json.JSONObject().put("ssid", ssid).put("password", pass).put("security", sec).toString()
+        } catch (error: Throwable) {
+            "FAILED: ${controlError(error)}"
+        }
+    }
+
+    /**
+     * Hotspot control follows the proven multi-path implementation supplied with
+     * NetworkUserService.java:
+     *  1. ITetheringConnector Binder API
+     *  2. TetheringManager framework API
+     *  3. IWifiManager.stopSoftAp()
+     *  4. cmd wifi stop-softap
+     *
+     * A request is never reported as successful until the Wi-Fi service reports
+     * AP_STATE_DISABLED. This is particularly important for OFF requests.
+     */
+    private fun setHotspotInternal(enabled: Boolean): String {
+        val thread = HandlerThread("Voltless-Hotspot").apply { start() }
+        val finished = CountDownLatch(1)
+        val result = arrayOf<String?>(null)
+
+        try {
+            Handler(thread.looper).post {
+                result[0] = try {
+                    controlHotspot(enabled)
+                } catch (error: Throwable) {
+                    val cause = error.cause ?: error
+                    "FAILED: Hotspot ${cause.javaClass.simpleName}: ${cause.message ?: "unknown error"}"
+                } finally {
+                    finished.countDown()
+                }
+            }
+            if (!finished.await(50, TimeUnit.SECONDS)) {
+                return "FAILED: Hotspot control timed out; final state was not verified."
+            }
+            return result[0] ?: "FAILED: Hotspot control returned no result."
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            return "FAILED: Hotspot control was interrupted."
+        } finally {
+            thread.quitSafely()
+        }
+    }
+
+    private fun controlHotspot(enabled: Boolean): String {
+        val attempts = mutableListOf<String>()
+        val targetState = if (enabled) 1 else 0
+        var callbackError: Int? = null
+
+        // First attempt: direct tethering connector Binder API. It exposes the
+        // same privileged start/stop operation used by the working reference.
+        try {
+            callbackError = requestHotspotConnector(enabled)
+            attempts += "tethering connector requested"
+        } catch (error: Throwable) {
+            attempts += "tethering connector: ${controlError(error)}"
+        }
+
+        if (enabled) {
+            // Start uses TetheringManager's callback API; stop is deliberately
+            // retried through all lower-level paths until AP_STATE_DISABLED.
+            if (waitForHotspotState(targetState, 12_000L)) {
+                return "OK: Hotspot ${if (enabled) "enabled" else "disabled"} — state verified."
+            }
+            try {
+                requestHotspotManager(enabled)
+                attempts += "TetheringManager requested"
+            } catch (error: Throwable) {
+                attempts += "TetheringManager: ${controlError(error)}"
+            }
+        } else {
+            // stopTethering on TetheringManager is independent of the connector
+            // call and is worth attempting even if the connector accepted stop.
+            try {
+                requestHotspotManager(false)
+                attempts += "TetheringManager stop requested"
+            } catch (error: Throwable) {
+                attempts += "TetheringManager: ${controlError(error)}"
+            }
+            if (waitForHotspotState(0, 4_000L)) {
+                return "OK: Hotspot disabled — state verified."
+            }
+
+            try {
+                val wifi = getSystemService("wifi", "android.net.wifi.IWifiManager\$Stub")
+                val method = wifi.javaClass.getMethod("stopSoftAp")
+                method.isAccessible = true
+                val returned = method.invoke(wifi)
+                if (returned == false) throw IllegalStateException("stopSoftAp rejected the request")
+                attempts += "IWifiManager.stopSoftAp requested"
+            } catch (error: Throwable) {
+                attempts += "IWifiManager.stopSoftAp: ${controlError(error)}"
+            }
+            if (waitForHotspotState(0, 4_000L)) {
+                return "OK: Hotspot disabled — state verified."
+            }
+
+            try {
+                val output = runCommand("/system/bin/cmd", "wifi", "stop-softap")
+                if (output.contains("unknown command", ignoreCase = true) ||
+                    output.contains("failed", ignoreCase = true) ||
+                    output.contains("error", ignoreCase = true)
+                ) {
+                    throw IllegalStateException(output.ifBlank { "shell command rejected" })
+                }
+                attempts += "cmd wifi stop-softap requested"
+            } catch (error: Throwable) {
+                attempts += "cmd wifi stop-softap: ${controlError(error)}"
+            }
+        }
+
+        if (waitForHotspotState(targetState, 8_000L)) {
+            return "OK: Hotspot ${if (enabled) "enabled" else "disabled"} — state verified."
+        }
+
+        val state = readHotspotState()
+        val stateText = when (state) {
+            0 -> "OFF"
+            1 -> "ON"
+            else -> "unknown"
+        }
+        val codeText = callbackError?.let { " tethering result code=$it." } ?: ""
+        return "FAILED: Hotspot did not reach ${if (enabled) "ON" else "OFF"}; current state=$stateText.$codeText Attempts: ${attempts.joinToString("; ")}"
+    }
+
+    private fun requestHotspotConnector(enabled: Boolean): Int? {
+        val tethering = getSystemService("tethering", "android.net.ITetheringConnector\$Stub")
+        val listenerClass = Class.forName("android.net.IIntResultListener")
+        val result = java.util.concurrent.atomic.AtomicInteger(Int.MIN_VALUE)
+        val listener = object : android.os.Binder() {
+            override fun onTransact(code: Int, data: android.os.Parcel, reply: android.os.Parcel?, flags: Int): Boolean {
+                if (code == 1598968902) {
+                    reply?.writeString("android.net.IIntResultListener")
+                    return true
+                }
+                if (code == 1) {
+                    data.enforceInterface("android.net.IIntResultListener")
+                    result.set(data.readInt())
+                    return true
+                }
+                return super.onTransact(code, data, reply, flags)
+            }
+        }
+        listener.attachInterface(null, "android.net.IIntResultListener")
+        val asInterface = Class.forName("android.net.IIntResultListener\$Stub")
+            .getMethod("asInterface", android.os.IBinder::class.java)
+            .invoke(null, listener)
+
+        val request = if (enabled) buildHotspotRequestParcel() else null
+        val methodName = if (enabled) "startTethering" else "stopTethering"
+        val requestType = if (enabled) Class.forName("android.net.TetheringRequestParcel")
+            else Int::class.javaPrimitiveType!!
+        val requestValue: Any = if (enabled) request!! else 0
+        try {
+            invokeExact(
+                tethering, methodName,
+                arrayOf<Class<*>>(requestType, String::class.java, String::class.java, listenerClass),
+                requestValue, "com.android.shell", null, asInterface
+            )
+        } catch (_: NoSuchMethodException) {
+            invokeExact(
+                tethering, methodName,
+                arrayOf<Class<*>>(requestType, String::class.java, listenerClass),
+                requestValue, "com.android.shell", asInterface
+            )
+        }
+        // The callback may arrive asynchronously. Its code is diagnostic only;
+        // final success is determined by reading the actual AP state.
+        return result.get().takeIf { it != Int.MIN_VALUE }
+    }
+
+    private fun buildHotspotRequestParcel(): Any {
+        val builderClass = Class.forName("android.net.TetheringManager\$TetheringRequest\$Builder")
+        val builder = builderClass.getConstructor(Int::class.javaPrimitiveType).newInstance(0)
+        return builderClass.getMethod("build").invoke(builder)
+            .let { request -> request.javaClass.getMethod("getParcel").invoke(request) }
+    }
+
+    private fun requestHotspotManager(enabled: Boolean) {
+        val context = shellContext()
+        val manager = context.getSystemService("tethering")
+            ?: throw IllegalStateException("TetheringManager unavailable")
+        val managerClass = Class.forName("android.net.TetheringManager")
+        val wifiType = managerClass.getField("TETHERING_WIFI").getInt(null)
+        if (!enabled) {
+            managerClass.getMethod("stopTethering", Int::class.javaPrimitiveType)
+                .invoke(manager, wifiType)
+            return
+        }
+
+        val callbackClass = Class.forName("android.net.TetheringManager\$StartTetheringCallback")
+        val callbackResult = CountDownLatch(1)
+        val callbackMessage = arrayOf<String?>(null)
+        val callback = Proxy.newProxyInstance(
+            callbackClass.classLoader,
+            arrayOf(callbackClass),
+            InvocationHandler { proxy, method, args ->
+                when (method.name) {
+                    "onTetheringStarted" -> {
+                        callbackMessage[0] = "started"
+                        callbackResult.countDown()
+                    }
+                    "onTetheringFailed" -> {
+                        callbackMessage[0] = "failed: ${args?.firstOrNull()}"
+                        callbackResult.countDown()
+                    }
+                    "toString" -> "VoltlessTetheringCallback"
+                    "hashCode" -> System.identityHashCode(proxy)
+                    "equals" -> proxy === args?.firstOrNull()
+                }
+                null
+            }
+        )
+        val requestBuilder = Class.forName("android.net.TetheringManager\$TetheringRequest\$Builder")
+            .getConstructor(Int::class.javaPrimitiveType).newInstance(wifiType)
+        val request = requestBuilder.javaClass.getMethod("build").invoke(requestBuilder)
+        val executor = Executor { command -> command.run() }
+        managerClass.getMethod(
+            "startTethering", request.javaClass, Executor::class.java, callbackClass
+        ).invoke(manager, request, executor, callback)
+        callbackResult.await(15, TimeUnit.SECONDS)
+        if (callbackMessage[0]?.startsWith("failed") == true) {
+            throw IllegalStateException("TetheringManager ${callbackMessage[0]}")
+        }
+    }
+
+    private fun waitForHotspotState(expected: Int, timeoutMillis: Long): Boolean {
+        val deadline = android.os.SystemClock.elapsedRealtime() + timeoutMillis
+        do {
+            if (readHotspotState() == expected) return true
+            android.os.SystemClock.sleep(200L)
+        } while (android.os.SystemClock.elapsedRealtime() < deadline)
+        return readHotspotState() == expected
+    }
+
+    /** Returns 0=disabled, 1=enabled, -1=unavailable/transitional. */
+    private fun readHotspotState(): Int {
+        return try {
+            val wifi = getSystemService("wifi", "android.net.wifi.IWifiManager\$Stub")
+            val state = wifi.javaClass.getMethod("getWifiApEnabledState").invoke(wifi) as Int
+            when (state) {
+                11 -> 0 // WIFI_AP_STATE_DISABLED
+                13 -> 1 // WIFI_AP_STATE_ENABLED
+                else -> -1
+            }
+        } catch (_: Throwable) {
+            try {
+                val wifi = shellContext().getSystemService("wifi")
+                    ?: return -1
+                val state = wifi.javaClass.getMethod("getWifiApState").invoke(wifi) as Int
+                when (state) {
+                    11 -> 0
+                    13 -> 1
+                    else -> -1
+                }
+            } catch (_: Throwable) {
+                -1
+            }
+        }
+    }
+
+    private fun getSystemService(name: String, stubClass: String): Any {
+        val binder = Class.forName("android.os.ServiceManager")
+            .getMethod("getService", String::class.java).invoke(null, name) as? android.os.IBinder
+            ?: throw IllegalStateException("$name service unavailable")
+        return Class.forName(stubClass)
+            .getMethod("asInterface", android.os.IBinder::class.java).invoke(null, binder)
+    }
+
+    private fun invokeExact(target: Any, name: String, types: Array<Class<*>>, vararg args: Any?): Any? {
+        val method = target.javaClass.getMethod(name, *types)
+        method.isAccessible = true
+        return method.invoke(target, *args)
+    }
+
+    private fun shellContext(): Context {
+        val activityThread = Class.forName("android.app.ActivityThread")
+        val current = runCatching {
+            activityThread.getMethod("currentActivityThread").invoke(null)
+        }.getOrNull() ?: activityThread.getMethod("systemMain").invoke(null)
+        val systemContext = activityThread.getMethod("getSystemContext").invoke(current) as Context
+        return systemContext.createPackageContext("com.android.shell", 0)
+    }
+
+    private fun runCommand(vararg command: String): String {
+        val process = ProcessBuilder(*command).redirectErrorStream(true).start()
+        val output = ByteArrayOutputStream()
+        val reader = Thread({
+            process.inputStream.use { input ->
+                val buffer = ByteArray(1024)
+                var total = 0
+                while (true) {
+                    val count = input.read(buffer)
+                    if (count < 0) break
+                    val accepted = minOf(count, 4096 - total)
+                    if (accepted > 0) {
+                        output.write(buffer, 0, accepted)
+                        total += accepted
+                    }
+                }
+            }
+        }, "Voltless-command-output").apply { isDaemon = true; start() }
+
+        if (!process.waitFor(5, TimeUnit.SECONDS)) {
+            process.destroyForcibly()
+            reader.join(500L)
+            throw IllegalStateException("command timed out")
+        }
+        reader.join(500L)
+        val detail = output.toString(Charsets.UTF_8.name()).trim()
+        if (process.exitValue() != 0) {
+            throw IllegalStateException(detail.ifBlank { "exit ${process.exitValue()}" })
+        }
+        return detail
+    }
+
+    private fun controlError(error: Throwable): String {
+        var cause = error
+        while (cause is java.lang.reflect.InvocationTargetException && cause.cause != null) {
+            cause = cause.cause!!
+        }
+        return if (cause is SecurityException) "permission denied" else
+            "${cause.javaClass.simpleName}: ${cause.message ?: "no detail"}"
+    }
+}

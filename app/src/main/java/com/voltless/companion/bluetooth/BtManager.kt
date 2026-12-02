@@ -1,0 +1,155 @@
+package com.voltless.companion.bluetooth
+
+import android.annotation.SuppressLint
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothManager
+import android.bluetooth.BluetoothServerSocket
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.os.Build
+import android.util.Log
+import androidx.core.content.ContextCompat
+import com.voltless.companion.core.Prefs
+import com.voltless.companion.core.UserError
+import com.voltless.companion.core.ioCancellable
+import com.voltless.companion.protocol.Wire
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import java.io.IOException
+import java.util.UUID
+
+/**
+ * Bluetooth Classic RFCOMM control link. We both LISTEN (Linux connects to us) and CONNECT (we connect to Linux)
+ * using the shared service UUID. Only the registered, bonded device is ever served or contacted.
+ */
+@SuppressLint("MissingPermission")
+class BtManager(private val ctx: Context, private val prefs: Prefs, private val scope: CoroutineScope) {
+    private val adapter: BluetoothAdapter? = ctx.getSystemService(BluetoothManager::class.java)?.adapter
+    private val uuid: UUID = UUID.fromString(Wire.SERVICE_UUID)
+
+    val enabled = MutableStateFlow(adapter?.isEnabled == true)
+    /** True while the registered device has an active Bluetooth (ACL) link to this phone. */
+    val aclConnected = MutableStateFlow(false)
+    val listening = MutableStateFlow(false)
+
+    var onIncoming: (suspend (ControlChannel) -> Unit)? = null
+    private var serverJob: Job? = null
+    @Volatile private var server: BluetoothServerSocket? = null
+
+    val isEnabled get() = adapter?.isEnabled == true
+    val available get() = adapter != null
+
+    fun hasPermission() = Build.VERSION.SDK_INT < 31 ||
+        ctx.checkSelfPermission(android.Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+
+    init {
+        val f = IntentFilter().apply {
+            addAction(BluetoothAdapter.ACTION_STATE_CHANGED)
+            addAction(BluetoothDevice.ACTION_ACL_CONNECTED)
+            addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED)
+        }
+        ContextCompat.registerReceiver(ctx, object : BroadcastReceiver() {
+            override fun onReceive(c: Context, i: Intent) {
+                when (i.action) {
+                    BluetoothAdapter.ACTION_STATE_CHANGED -> {
+                        enabled.value = adapter?.isEnabled == true
+                        if (!enabled.value) aclConnected.value = false
+                    }
+                    BluetoothDevice.ACTION_ACL_CONNECTED, BluetoothDevice.ACTION_ACL_DISCONNECTED -> {
+                        val dev = if (Build.VERSION.SDK_INT >= 33)
+                            i.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
+                        else @Suppress("DEPRECATION") i.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
+                        if (dev != null && dev.address.equals(prefs.deviceAddress.value, ignoreCase = true))
+                            aclConnected.value = i.action == BluetoothDevice.ACTION_ACL_CONNECTED
+                    }
+                }
+            }
+        }, f, ContextCompat.RECEIVER_EXPORTED) // system broadcasts
+    }
+
+    /** Best-effort probe of the ACL state (hidden API; falls back to the last broadcast). */
+    fun refresh() {
+        enabled.value = adapter?.isEnabled == true
+        val dev = registeredDevice() ?: run { aclConnected.value = false; return }
+        runCatching { aclConnected.value = dev.javaClass.getMethod("isConnected").invoke(dev) as Boolean }
+    }
+
+    fun bondedDevices(): List<BluetoothDevice> =
+        if (!hasPermission()) emptyList() else adapter?.bondedDevices?.toList().orEmpty()
+
+    fun registeredDevice(): BluetoothDevice? {
+        val addr = prefs.deviceAddress.value ?: return null
+        if (!hasPermission()) return null
+        return adapter?.bondedDevices?.firstOrNull { it.address.equals(addr, ignoreCase = true) }
+    }
+
+    fun startListening() {
+        if (serverJob?.isActive == true) return
+        serverJob = scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            while (isActive) {
+                if (!hasPermission()) { delay(3000); continue }
+                if (!enabled.value) { listening.value = false; enabled.first { it } }
+                val ss = try {
+                    adapter!!.listenUsingRfcommWithServiceRecord("Voltless", uuid)
+                } catch (e: IOException) { Log.w("Voltless", "listen failed: ${e.message}"); delay(2000); continue }
+                server = ss
+                listening.value = true
+                try {
+                    while (isActive) {
+                        val sock = ss.accept()
+                        val dev = sock.remoteDevice
+                        val ok = dev.address.equals(prefs.deviceAddress.value, ignoreCase = true) &&
+                            dev.bondState == BluetoothDevice.BOND_BONDED
+                        if (!ok) { Log.w("Voltless", "rejected RFCOMM from unregistered device"); runCatching { sock.close() }; continue }
+                        aclConnected.value = true
+                        val ch = ControlChannel(sock, dev, scope)
+                        scope.launch { try { onIncoming?.invoke(ch) } finally { ch.close() } }
+                    }
+                } catch (_: IOException) {
+                } finally {
+                    listening.value = false
+                    runCatching { ss.close() }
+                    server = null
+                }
+                if (isActive) delay(1500)
+            }
+        }
+    }
+
+    fun stopListening() {
+        serverJob?.cancel(); serverJob = null
+        runCatching { server?.close() }
+        listening.value = false
+    }
+
+    /** Opens a fresh RFCOMM channel to the registered device (with retries). */
+    suspend fun connect(device: BluetoothDevice): ControlChannel {
+        if (!hasPermission()) throw UserError("Bluetooth permission is required.")
+        if (!isEnabled) throw UserError("Bluetooth is turned off.")
+        if (device.bondState != BluetoothDevice.BOND_BONDED) throw UserError("The laptop is no longer paired. Pair it again in Bluetooth settings.")
+        var last: String? = null
+        repeat(3) { attempt ->
+            runCatching { adapter?.cancelDiscovery() }
+            val sock = device.createRfcommSocketToServiceRecord(uuid)
+            try {
+                ioCancellable(onCancel = { sock.close() }) { sock.connect() }
+                aclConnected.value = true
+                return ControlChannel(sock, device, scope)
+            } catch (e: IOException) {
+                last = e.message
+                runCatching { sock.close() }
+                if (attempt < 2) delay(1000L * (attempt + 1))
+            }
+        }
+        throw UserError("Could not reach ${device.name ?: "the laptop"} over Bluetooth (${last ?: "no response"}). Make sure Voltless is running on the laptop.")
+    }
+}
