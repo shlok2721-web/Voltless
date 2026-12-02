@@ -1,4 +1,4 @@
-# airdrop-lan
+# Voltless
 
 Minimal Rust + GTK4 app for Bluetooth-controlled, temporary Wi-Fi file
 transfer between Linux and an Android phone.
