@@ -120,31 +120,48 @@ pub async fn run_controller(
                             });
                             continue;
                         }
-                        let ctrl = link.as_mut().expect("ensure_link just populated it");
-
+                        // Take the channel out of `link` so `do_send` borrows
+                        // an owned local instead of `link` itself -- `link`
+                        // would otherwise stay borrowed for as long as `send`
+                        // (pinned, and alive across the whole inner loop
+                        // below) exists, which would stop us reassigning
+                        // `link` afterward.
+                        let mut ctrl = link.take().expect("ensure_link just populated it");
                         let (ctx, crx) = watch::channel(false);
-                        let send = do_send(ctrl, &path, &ui_tx, crx);
-                        tokio::pin!(send);
 
-                        let result = loop {
-                            tokio::select! {
-                                result = &mut send => break result,
-                                command = cmd_rx.recv() => match command {
-                                    Some(AppCommand::CancelTransfer) => {
-                                        let _ = ctx.send(true);
-                                    }
-                                    Some(command) => pending_commands.push_back(command),
-                                    None => {
-                                        let _ = ctx.send(true);
-                                        break Err(anyhow!("command channel closed"));
+                        // Scoped in its own block so the pinned future (and
+                        // its borrow of `ctrl`) is fully dropped by the time
+                        // this block ends -- a `Future`'s `Drop` impl could
+                        // in principle still touch what it borrowed, so the
+                        // borrow checker conservatively extends the borrow
+                        // to the future's drop point, not just its last
+                        // `.await`. Without this block, `ctrl` couldn't be
+                        // used again right below to put it back into `link`.
+                        let result = {
+                            let send = do_send(&mut ctrl, &path, &ui_tx, crx);
+                            tokio::pin!(send);
+                            loop {
+                                tokio::select! {
+                                    result = &mut send => break result,
+                                    command = cmd_rx.recv() => match command {
+                                        Some(AppCommand::CancelTransfer) => {
+                                            let _ = ctx.send(true);
+                                        }
+                                        Some(command) => pending_commands.push_back(command),
+                                        None => {
+                                            let _ = ctx.send(true);
+                                            break Err(anyhow!("command channel closed"));
+                                        }
                                     }
                                 }
                             }
                         };
+                        match &result {
+                            Ok(()) => link = Some(ctrl),
+                            Err(e) if !is_link_broken(e) => link = Some(ctrl),
+                            Err(_) => {} // link stays None: channel is presumed dead
+                        }
                         if let Err(e) = result {
-                            if is_link_broken(&e) {
-                                link = None;
-                            }
                             let _ = ui_tx.send(UiEvent::TransferFinished {
                                 ok: false,
                                 message: e.to_string(),
@@ -212,30 +229,43 @@ pub async fn run_controller(
             }, if link.is_some() => {
                 match msg {
                     Ok(m @ ControlMsg::ReceiveRequest { .. }) => {
-                        let ctrl = link.as_mut().expect("link is Some in this branch");
+                        // Same reasoning as the SendFile branch above: take
+                        // the channel out of `link` so it's an owned local
+                        // for the duration of the borrow, instead of
+                        // keeping `link` itself borrowed for as long as
+                        // `recv_fut` lives.
+                        let mut ctrl = link.take().expect("link is Some in this branch");
                         let (ctx, crx) = watch::channel(false);
-                        let recv_fut = handle_receive_request(ctrl, m, &ui_tx, crx);
-                        tokio::pin!(recv_fut);
 
-                        let result = loop {
-                            tokio::select! {
-                                result = &mut recv_fut => break result,
-                                command = cmd_rx.recv() => match command {
-                                    Some(AppCommand::CancelTransfer) => {
-                                        let _ = ctx.send(true);
-                                    }
-                                    Some(command) => pending_commands.push_back(command),
-                                    None => {
-                                        let _ = ctx.send(true);
-                                        break Err(anyhow!("command channel closed"));
+                        // See the matching comment in the SendFile branch
+                        // above: scoping this in its own block ensures the
+                        // pinned future (and its borrow of `ctrl`) is fully
+                        // dropped before `ctrl` is used again below.
+                        let result = {
+                            let recv_fut = handle_receive_request(&mut ctrl, m, &ui_tx, crx);
+                            tokio::pin!(recv_fut);
+                            loop {
+                                tokio::select! {
+                                    result = &mut recv_fut => break result,
+                                    command = cmd_rx.recv() => match command {
+                                        Some(AppCommand::CancelTransfer) => {
+                                            let _ = ctx.send(true);
+                                        }
+                                        Some(command) => pending_commands.push_back(command),
+                                        None => {
+                                            let _ = ctx.send(true);
+                                            break Err(anyhow!("command channel closed"));
+                                        }
                                     }
                                 }
                             }
                         };
+                        match &result {
+                            Ok(()) => link = Some(ctrl),
+                            Err(e) if !is_link_broken(e) => link = Some(ctrl),
+                            Err(_) => {} // link stays None: channel is presumed dead
+                        }
                         if let Err(e) = result {
-                            if is_link_broken(&e) {
-                                link = None;
-                            }
                             let _ = ui_tx.send(UiEvent::TransferFinished {
                                 ok: false,
                                 message: e.to_string(),
@@ -577,9 +607,10 @@ async fn handle_receive_request(
 
     // MVP policy: auto-accept (matches the original Linux-receiving
     // behaviour). A future version could prompt via the UI here instead.
+    let accept = ControlMsg::Accept { session_id: session_id.clone() };
     tokio::select! {
         _ = cancel_rx.changed() => return Err(anyhow!("transfer cancelled")),
-        result = ctrl.send(&ControlMsg::Accept { session_id: session_id.clone() }) => result?,
+        result = ctrl.send(&accept) => result?,
     }
 
     let mut joined_new_profile: Option<String> = None;
