@@ -62,7 +62,7 @@ struct Registry {
     devices: HashMap<Uuid, KnownDevice>,
 }
 
-fn config_dir() -> PathBuf {
+pub(crate) fn config_dir() -> PathBuf {
     if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
         return PathBuf::from(xdg).join("voltless");
     }

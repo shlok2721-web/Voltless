@@ -2,7 +2,7 @@ use crate::bluetooth::BtControl;
 use crate::identity::{self, SelfIdentity};
 use crate::protocol::{ControlMsg, Endpoint, REJECT_HOTSPOT_REQUIRED};
 use crate::wifi_control::{self, WifiListener};
-use crate::{discovery, keyring, transfer, wifi};
+use crate::{discovery, keyring, settings, transfer, wifi};
 use anyhow::{anyhow, Context, Result};
 use bluer::rfcomm::Stream as RfcommStream;
 use bluer::Address;
@@ -13,7 +13,9 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{
+    AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
+};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
@@ -23,6 +25,10 @@ pub enum AppCommand {
     CancelTransfer,
     Reconnect,
     Forget,
+    /// Manually set the phone's Bluetooth address (`AA:BB:CC:DD:EE:FF`).
+    SetBluetoothMac(String),
+    /// Change where received files are saved (`None` = `~/Downloads`).
+    SetSaveDir(Option<PathBuf>),
 }
 
 pub enum UiEvent {
@@ -111,9 +117,7 @@ pub async fn run_controller(
     let wifi_listener = match WifiListener::bind().await {
         Ok(l) => Some(l),
         Err(e) => {
-            let _ = ui_tx.send(UiEvent::Status(format!(
-                "Wi-Fi control listener unavailable: {e}"
-            )));
+            let _ = ui_tx.send(UiEvent::Status(format!("Wi-Fi control listener unavailable: {e}")));
             None
         }
     };
@@ -130,9 +134,13 @@ pub async fn run_controller(
         }
     };
 
-    let mut device_addr: Option<Address> = match keyring::load_device().await {
-        Ok(Some((mac, _name))) => mac.parse().ok(),
-        _ => None,
+    // A manually configured address (Settings) wins over the keyring entry.
+    let mut device_addr: Option<Address> = match settings::load().bt_mac.and_then(|m| m.trim().parse().ok()) {
+        Some(a) => Some(a),
+        None => match keyring::load_device().await {
+            Ok(Some((mac, _name))) => mac.parse().ok(),
+            _ => None,
+        },
     };
 
     // The registered device's persistent ID, if one has completed a
@@ -140,26 +148,9 @@ pub async fn run_controller(
     let mut device_id: Option<Uuid> = identity::only_known_device().map(|k| k.device_id);
 
     if device_addr.is_none() {
-        // Bootstrap only. We never auto-pick "the first paired device" once
-        // something is registered -- but with nothing registered yet and
-        // exactly one bonded phone, that's an unambiguous default. With
-        // zero or several bonded devices we can't guess, so we just report
-        // the situation; the user resolves it by pairing only the one
-        // phone they intend to use (a dedicated device-picker dialog is a
-        // reasonable follow-up, not included here).
-        match bt.list_candidate_phones().await {
-            Ok(devices) if devices.len() == 1 => {
-                let dev = &devices[0];
-                device_addr = Some(dev.address);
-                let _ = keyring::save_device(&dev.address.to_string(), &dev.name).await;
-            }
-            Ok(devices) if devices.len() > 1 => {
-                let _ = ui_tx.send(UiEvent::Status(
-                    "Multiple paired devices found; unpair all but your phone, then Reconnect"
-                        .into(),
-                ));
-            }
-            _ => {}
+        if let Some((addr, name)) = bootstrap_bt(&bt, &ui_tx).await {
+            device_addr = Some(addr);
+            let _ = keyring::save_device(&addr.to_string(), &name).await;
         }
     }
 
@@ -258,7 +249,45 @@ pub async fn run_controller(
                             let _ = ui_tx.send(UiEvent::DeviceStatus(format!("Reconnect failed: {e}")));
                         }
                     }
+                    AppCommand::SetBluetoothMac(raw) => {
+                        let raw = raw.trim().to_uppercase();
+                        match raw.parse::<Address>() {
+                            Ok(addr) => {
+                                let mut cfg = settings::load();
+                                cfg.bt_mac = Some(addr.to_string());
+                                let _ = settings::save(&cfg);
+                                let _ = keyring::save_device(&addr.to_string(), "Phone").await;
+                                device_addr = Some(addr);
+                                link = None;
+                                let _ = ui_tx.send(UiEvent::DeviceStatus(format!("Registered: {addr}")));
+                                if let Err(e) = ensure_link_any(
+                                    &mut bt, &me, &mut device_addr, &mut device_id, &mut link, &ui_tx,
+                                )
+                                .await
+                                {
+                                    let _ = ui_tx.send(UiEvent::DeviceStatus(format!("Not connected: {e}")));
+                                }
+                            }
+                            Err(_) => {
+                                let _ = ui_tx.send(UiEvent::Status(format!(
+                                    "'{raw}' is not a valid Bluetooth address (expected AA:BB:CC:DD:EE:FF)"
+                                )));
+                            }
+                        }
+                    }
+                    AppCommand::SetSaveDir(dir) => {
+                        let mut cfg = settings::load();
+                        cfg.save_dir = dir.map(|d| d.to_string_lossy().to_string());
+                        let _ = settings::save(&cfg);
+                        let _ = ui_tx.send(UiEvent::Status(format!(
+                            "Received files will be saved to {}",
+                            settings::save_dir().display()
+                        )));
+                    }
                     AppCommand::Forget => {
+                        let mut cfg = settings::load();
+                        cfg.bt_mac = None;
+                        let _ = settings::save(&cfg);
                         let _ = keyring::forget_device().await;
                         let _ = identity::forget_all();
                         device_addr = None;
@@ -432,6 +461,42 @@ where
     }
 }
 
+/// One-time Bluetooth bootstrap when nothing is registered: pick the phone
+/// from the paired devices. Strict tier first (phone/computer class or our
+/// service UUID), then a looser tier that only drops devices positively known
+/// not to be phones. Exactly one candidate is required; otherwise the user is
+/// told what was seen and how to fix it (pair, or set the address in Settings).
+async fn bootstrap_bt(
+    bt: &BtControl,
+    ui_tx: &mpsc::UnboundedSender<UiEvent>,
+) -> Option<(Address, String)> {
+    let mut c = bt.list_candidate_phones().await.unwrap_or_default();
+    if c.is_empty() {
+        c = bt.list_fallback_candidates().await.unwrap_or_default();
+    }
+    match c.len() {
+        1 => Some((c[0].address, c[0].name.clone())),
+        0 => {
+            let seen = bt.describe_paired().await;
+            let _ = ui_tx.send(UiEvent::Status(format!(
+                "No paired phone found ({seen}). Pair the phone, or enter its Bluetooth address in Settings."
+            )));
+            None
+        }
+        _ => {
+            let names = c
+                .iter()
+                .map(|d| format!("{} [{}]", d.name, d.address))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let _ = ui_tx.send(UiEvent::Status(format!(
+                "Several paired devices could be the phone ({names}). Enter the right Bluetooth address in Settings."
+            )));
+            None
+        }
+    }
+}
+
 /// Connects (if not already connected) to the registered device and stores
 /// the resulting persistent control channel in `link`. A no-op if `link` is
 /// already populated, so callers can call this freely before every
@@ -458,19 +523,9 @@ async fn ensure_link_any(
     let _ = ui_tx.send(UiEvent::Status("Looking for your phone on Wi-Fi...".into()));
     let wifi_note = match try_wifi(me, *device_id).await {
         Ok(Some((ch, peer, endpoint))) => {
-            record_peer(
-                &peer,
-                "wifi",
-                Some(&endpoint.to_string()),
-                device_id,
-                device_addr,
-            )
-            .await;
+            record_peer(&peer, "wifi", Some(&endpoint.to_string()), device_id, device_addr).await;
             *link = Some(ch);
-            let _ = ui_tx.send(UiEvent::DeviceStatus(format!(
-                "Connected over Wi-Fi: {}",
-                peer.name
-            )));
+            let _ = ui_tx.send(UiEvent::DeviceStatus(format!("Connected over Wi-Fi: {}", peer.name)));
             return Ok(());
         }
         Ok(None) => "phone not found on Wi-Fi".to_string(),
@@ -479,17 +534,28 @@ async fn ensure_link_any(
 
     // Priority 2: Bluetooth. The address comes from the keyring registration
     // or, for a device first learned over Wi-Fi, from its Hello `bt_address`.
-    let addr = match *device_addr {
-        Some(a) => a,
+    let known = match *device_addr {
+        Some(a) => Some(a),
         None => device_id
             .and_then(identity::lookup)
             .and_then(|k| k.bt_address)
-            .and_then(|s| s.parse::<Address>().ok())
-            .ok_or_else(|| anyhow!("{wifi_note}, and no Bluetooth device is registered"))?,
+            .and_then(|s| s.parse::<Address>().ok()),
     };
-    let _ = ui_tx.send(UiEvent::Status(format!(
-        "{wifi_note}; connecting over Bluetooth..."
-    )));
+    let addr = match known {
+        Some(a) => a,
+        None => match bootstrap_bt(bt, ui_tx).await {
+            Some((a, name)) => {
+                let _ = keyring::save_device(&a.to_string(), &name).await;
+                a
+            }
+            None => {
+                return Err(anyhow!(
+                    "{wifi_note}, and no Bluetooth device is registered (set the phone's Bluetooth address in Settings)"
+                ))
+            }
+        },
+    };
+    let _ = ui_tx.send(UiEvent::Status(format!("{wifi_note}; connecting over Bluetooth...")));
     let stream = bt.connect(addr).await?;
     let mut ch = ControlChannel::from_bluetooth(stream);
     let peer = client_handshake(&mut ch, me, *device_id).await?;
@@ -498,9 +564,7 @@ async fn ensure_link_any(
         *device_addr = Some(addr);
     }
     *link = Some(ch);
-    let _ = ui_tx.send(UiEvent::DeviceStatus(format!(
-        "Connected over Bluetooth: {addr}"
-    )));
+    let _ = ui_tx.send(UiEvent::DeviceStatus(format!("Connected over Bluetooth: {addr}")));
     Ok(())
 }
 
@@ -531,10 +595,7 @@ async fn try_wifi(
         None => {
             let peers = discovery::discover(WIFI_DISCOVERY_TIMEOUT).await?;
             let mine = me.device_id;
-            let mut others: Vec<_> = peers
-                .into_iter()
-                .filter(|p| p.device_id != Some(mine))
-                .collect();
+            let mut others: Vec<_> = peers.into_iter().filter(|p| p.device_id != Some(mine)).collect();
             if others.len() == 1 {
                 let peer = others.remove(0);
                 dial_peer(&peer, me, None).await.map(Some)
@@ -605,11 +666,7 @@ async fn record_peer(
     );
     // A device first learned over Wi-Fi may tell us its Bluetooth address.
     if device_addr.is_none() {
-        if let Some(addr) = peer
-            .bt_address
-            .as_deref()
-            .and_then(|s| s.parse::<Address>().ok())
-        {
+        if let Some(addr) = peer.bt_address.as_deref().and_then(|s| s.parse::<Address>().ok()) {
             *device_addr = Some(addr);
             let _ = keyring::save_device(&addr.to_string(), &peer.name).await;
         }
@@ -769,9 +826,7 @@ async fn client_handshake(
         return Err(anyhow!("expected HelloAck, got {reply:?}"));
     };
     if !accepted {
-        return Err(anyhow!(
-            "the peer refused the connection (unrecognized device)"
-        ));
+        return Err(anyhow!("the peer refused the connection (unrecognized device)"));
     }
     let peer_id = Uuid::parse_str(&device_id).context("peer sent a malformed device id")?;
     if let Some(expected) = expected {
@@ -1295,7 +1350,7 @@ async fn handle_receive_request(
         return Ok(());
     }
 
-    let dest_dir = dirs_next_downloads();
+    let dest_dir = settings::save_dir();
     tokio::fs::create_dir_all(&dest_dir).await?;
     let dest = unique_destination(&dest_dir, &safe_name).await;
 
@@ -1406,10 +1461,4 @@ async fn receive_session(
         PHONE_CONNECT_TIMEOUT,
     )
     .await
-}
-
-fn dirs_next_downloads() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(|h| PathBuf::from(h).join("Downloads"))
-        .unwrap_or_else(|| PathBuf::from("."))
 }

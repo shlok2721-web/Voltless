@@ -14,6 +14,7 @@ mod discovery;
 mod identity;
 mod keyring;
 mod protocol;
+mod settings;
 mod transfer;
 mod wifi;
 mod wifi_control;
@@ -400,7 +401,7 @@ fn open_settings_dialog(parent: &ApplicationWindow, cmd_tx: mpsc::UnboundedSende
         .title("Settings")
         .transient_for(parent)
         .modal(true)
-        .default_width(340)
+        .default_width(420)
         .build();
 
     let header = HeaderBar::new();
@@ -417,6 +418,83 @@ fn open_settings_dialog(parent: &ApplicationWindow, cmd_tx: mpsc::UnboundedSende
     info_label.set_wrap(true);
     info_label.add_css_class("voltless-subtitle");
     box_.append(&info_label);
+
+    let cfg = settings::load();
+
+    // --- Phone Bluetooth address (manual override for discovery).
+    let mac_title = Label::new(Some("Phone Bluetooth address"));
+    mac_title.set_xalign(0.0);
+    box_.append(&mac_title);
+    let mac_row = GtkBox::new(Orientation::Horizontal, 6);
+    let mac_entry = gtk::Entry::new();
+    mac_entry.set_hexpand(true);
+    mac_entry.set_placeholder_text(Some("AA:BB:CC:DD:EE:FF"));
+    if let Some(mac) = &cfg.bt_mac {
+        mac_entry.set_text(mac);
+    }
+    let mac_save = Button::with_label("Save");
+    mac_row.append(&mac_entry);
+    mac_row.append(&mac_save);
+    box_.append(&mac_row);
+    let mac_hint = Label::new(Some(
+        "Use this if the phone isn't found automatically. Find it in Android: Settings > About phone > Bluetooth address.",
+    ));
+    mac_hint.set_wrap(true);
+    mac_hint.set_xalign(0.0);
+    mac_hint.add_css_class("voltless-subtitle");
+    box_.append(&mac_hint);
+
+    // --- Where received files are saved.
+    let dir_title = Label::new(Some("Save received files to"));
+    dir_title.set_xalign(0.0);
+    dir_title.set_margin_top(6);
+    box_.append(&dir_title);
+    let dir_label = Label::new(Some(&settings::save_dir().to_string_lossy()));
+    dir_label.set_xalign(0.0);
+    dir_label.set_wrap(true);
+    dir_label.set_selectable(true);
+    dir_label.add_css_class("voltless-subtitle");
+    box_.append(&dir_label);
+    let dir_row = GtkBox::new(Orientation::Horizontal, 6);
+    let dir_choose = Button::with_label("Choose folder…");
+    let dir_reset = Button::with_label("Reset to Downloads");
+    dir_row.append(&dir_choose);
+    dir_row.append(&dir_reset);
+    box_.append(&dir_row);
+
+    {
+        let cmd_tx = cmd_tx.clone();
+        let mac_entry = mac_entry.clone();
+        mac_save.connect_clicked(move |_| {
+            let _ = cmd_tx.send(AppCommand::SetBluetoothMac(mac_entry.text().to_string()));
+        });
+    }
+    {
+        let cmd_tx = cmd_tx.clone();
+        let dir_label = dir_label.clone();
+        let parent = settings_window.clone();
+        dir_choose.connect_clicked(move |_| {
+            let dialog = FileDialog::builder().title("Choose a save folder").build();
+            let cmd_tx = cmd_tx.clone();
+            let dir_label = dir_label.clone();
+            dialog.select_folder(Some(&parent), gio::Cancellable::NONE, move |res| {
+                if let Ok(file) = res {
+                    if let Some(path) = file.path() {
+                        dir_label.set_text(&path.to_string_lossy());
+                        let _ = cmd_tx.send(AppCommand::SetSaveDir(Some(path)));
+                    }
+                }
+            });
+        });
+    }
+    {
+        let cmd_tx = cmd_tx.clone();
+        let dir_label = dir_label.clone();
+        dir_reset.connect_clicked(move |_| {
+            dir_label.set_text(&settings::default_save_dir().to_string_lossy());
+            let _ = cmd_tx.send(AppCommand::SetSaveDir(None));
+        });
+    }
 
     let (reconnect_content, _reconnect_icon, _reconnect_text) =
         icon_label_row("view-refresh-symbolic", "Reconnect", 6);

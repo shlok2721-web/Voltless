@@ -50,6 +50,12 @@ pub struct PairedDevice {
     /// the registered device. See `is_plausible_phone` for how this is
     /// decided.
     pub likely_phone: bool,
+    /// True if BlueZ reports a device class that can never be the phone
+    /// (speaker/headset, keyboard/mouse, wearable, toy) and the device does
+    /// not advertise our service.
+    pub excluded: bool,
+    /// Human-readable device class, for diagnostics.
+    pub class_desc: String,
 }
 
 /// Bluetooth "Class of Device" major device class field (bits 8-12 of the
@@ -88,6 +94,40 @@ fn major_device_class(class: u32) -> u32 {
 ///    device runs Voltless -- so callers should treat it as "worth offering
 ///    to the user", not "safe to auto-register silently" when more than one
 ///    such candidate exists.
+/// True only for devices that are positively NOT a phone/computer: a known
+/// bad major class and no Voltless service. Unknown/unresolved classes are
+/// NOT excluded -- BlueZ often has no class cached for a bonded phone, and
+/// treating that as "not a phone" is what made discovery find nothing.
+async fn is_excluded(device: &Device) -> bool {
+    if let Ok(Some(uuids)) = device.uuids().await {
+        if uuids.contains(&CONTROL_UUID) {
+            return false;
+        }
+    }
+    match device.class().await {
+        Ok(Some(class)) => matches!(
+            major_device_class(class),
+            cod_major::AUDIO_VIDEO | cod_major::PERIPHERAL | cod_major::WEARABLE | cod_major::TOY
+        ),
+        _ => false,
+    }
+}
+
+async fn class_description(device: &Device) -> String {
+    match device.class().await {
+        Ok(Some(class)) => match major_device_class(class) {
+            cod_major::COMPUTER => "computer".into(),
+            cod_major::PHONE => "phone".into(),
+            cod_major::AUDIO_VIDEO => "audio/video".into(),
+            cod_major::PERIPHERAL => "peripheral".into(),
+            cod_major::WEARABLE => "wearable".into(),
+            cod_major::TOY => "toy".into(),
+            other => format!("class {other}"),
+        },
+        _ => "unknown class".into(),
+    }
+}
+
 async fn is_plausible_phone(device: &Device) -> bool {
     if let Ok(Some(uuids)) = device.uuids().await {
         if uuids.contains(&CONTROL_UUID) {
@@ -100,10 +140,7 @@ async fn is_plausible_phone(device: &Device) -> bool {
             matches!(major, cod_major::PHONE | cod_major::COMPUTER)
                 && !matches!(
                     major,
-                    cod_major::AUDIO_VIDEO
-                        | cod_major::PERIPHERAL
-                        | cod_major::WEARABLE
-                        | cod_major::TOY
+                    cod_major::AUDIO_VIDEO | cod_major::PERIPHERAL | cod_major::WEARABLE | cod_major::TOY
                 )
         }
         // No class reported at all: BlueZ hasn't resolved it yet. Rather
@@ -186,10 +223,14 @@ impl BtControl {
                     .flatten()
                     .unwrap_or_else(|| addr.to_string());
                 let likely_phone = is_plausible_phone(&device).await;
+                let excluded = is_excluded(&device).await;
+                let class_desc = class_description(&device).await;
                 out.push(PairedDevice {
                     address: addr,
                     name,
                     likely_phone,
+                    excluded,
+                    class_desc,
                 });
             }
         }
@@ -210,6 +251,31 @@ impl BtControl {
             .into_iter()
             .filter(|d| d.likely_phone)
             .collect())
+    }
+
+    /// Looser second tier for the bootstrap: every paired device that is not
+    /// positively ruled out (speaker, keyboard, watch...). Used only when the
+    /// strict list is empty, e.g. BlueZ has no cached class for the phone.
+    pub async fn list_fallback_candidates(&self) -> Result<Vec<PairedDevice>> {
+        Ok(self
+            .list_paired_devices()
+            .await?
+            .into_iter()
+            .filter(|d| !d.excluded)
+            .collect())
+    }
+
+    /// One-line summary of everything paired, for error messages.
+    pub async fn describe_paired(&self) -> String {
+        match self.list_paired_devices().await {
+            Ok(d) if d.is_empty() => "no devices are paired with this laptop".to_string(),
+            Ok(d) => d
+                .iter()
+                .map(|p| format!("{} [{}] ({})", p.name, p.address, p.class_desc))
+                .collect::<Vec<_>>()
+                .join(", "),
+            Err(e) => format!("could not list paired devices: {e}"),
+        }
     }
 
     /// Re-checks a specific, already-registered address against
@@ -248,10 +314,10 @@ impl BtControl {
         // registration made before this filtering existed (the original
         // bug -- a speaker's address saved as "the phone") the next time we
         // actually try to use it, rather than only when it's first chosen.
-        if !is_plausible_phone(&device).await {
+        if is_excluded(&device).await {
             let name = device.name().await.ok().flatten().unwrap_or_default();
             return Err(anyhow!(
-                "{addr} ({name}) does not look like a phone (its Bluetooth device class or advertised services don't match); it will not be used as the registered device. Forget it and register the correct phone instead."
+                "{addr} ({name}) is a speaker/headset/peripheral, not a phone; it will not be used. Set the phone's Bluetooth address in Settings instead."
             ));
         }
         if !device.is_connected().await.unwrap_or(false) {
