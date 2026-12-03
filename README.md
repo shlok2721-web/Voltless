@@ -1,113 +1,359 @@
-# Voltless
+<div align="center">
 
-Voltless is a Rust and GTK4 desktop application for Bluetooth-controlled,
-temporary Wi-Fi file transfers between Linux and an Android phone.
+<img src="Voltless-archbook-daemon/assets/voltless.svg" width="96" height="96" alt="Voltless icon">
 
-## Repository layout
+<h1>Voltless</h1>
 
-```text
-Voltless/
-├── .github/
-│   └── workflows/
-│       └── build.yml       # CI build, artifact packaging, tagged releases
-├── src/
-│   ├── main.rs             # GTK4 application and UI
-│   ├── controller.rs       # Coordinates Bluetooth, Wi-Fi and transfers
-│   ├── bluetooth.rs        # BlueZ RFCOMM control channel
-│   ├── wifi.rs             # NetworkManager (nmcli) integration
-│   ├── transfer.rs         # Encrypted streaming and SHA-256 verification
-│   ├── protocol.rs         # Bluetooth control-message definitions
-│   └── keyring.rs          # Secret Service/keyring integration
-├── .gitignore
-├── Cargo.toml
-└── README.md
+<p><strong>Send files between your Android phone and Linux laptop at full Wi-Fi speed, with Bluetooth doing the waking up.</strong></p>
+
+<p>
+A native GTK4 desktop app and an Android companion that agree on a transfer over low-power Bluetooth,<br>
+bring up a temporary Wi-Fi link only when needed, move the file encrypted, and tear everything down again.
+</p>
+
+<p>
+<img alt="Desktop" src="https://img.shields.io/badge/desktop-Linux%20x86--64-1f2328?style=flat-square">
+<img alt="Mobile" src="https://img.shields.io/badge/mobile-Android%2010%2B-1f2328?style=flat-square">
+<img alt="Built with Rust" src="https://img.shields.io/badge/desktop-Rust%20%2B%20GTK4-1f2328?style=flat-square">
+<img alt="Built with Kotlin" src="https://img.shields.io/badge/mobile-Kotlin%20%2B%20Compose-1f2328?style=flat-square">
+<img alt="Encryption" src="https://img.shields.io/badge/transfer-ChaCha20--Poly1305-1f2328?style=flat-square">
+<img alt="Status" src="https://img.shields.io/badge/status-early%20development-b54708?style=flat-square">
+</p>
+
+<p>
+<a href="#how-it-works">How it works</a> &nbsp;·&nbsp;
+<a href="#features">Features</a> &nbsp;·&nbsp;
+<a href="#getting-started">Getting started</a> &nbsp;·&nbsp;
+<a href="#building">Building</a> &nbsp;·&nbsp;
+<a href="#troubleshooting">Troubleshooting</a> &nbsp;·&nbsp;
+<a href="#protocol">Protocol</a>
+</p>
+
+</div>
+
+---
+
+## Overview
+
+Voltless exists because of one trade-off: **Bluetooth is cheap on battery, Wi-Fi is fast.**
+Keeping a Wi-Fi hotspot or a scanning radio running all day just in case you send a file is
+wasteful, and Bluetooth alone is far too slow for anything large.
+
+So Voltless uses each for what it is good at:
+
+- **Bluetooth (RFCOMM)** is the always-available, low-power *control channel*. It carries a few
+  hundred bytes of JSON: "I have a file", "yes, send it", "here is how to reach me".
+- **Wi-Fi** is the *data channel*, brought up only for the duration of a transfer and shut down
+  afterwards. If both devices are already on the same network, Bluetooth is skipped entirely.
+
+<table>
+<tr>
+<td width="33%" valign="top">
+
+**Wi-Fi first, Bluetooth to wake**<br>
+Already on the same network? The devices find each other over mDNS and Bluetooth is never
+touched. Otherwise Bluetooth is the way to get a fast link started.
+
+</td>
+<td width="33%" valign="top">
+
+**The phone is the hotspot**<br>
+Android always provides the access point and the laptop always joins as a client, so the
+laptop never needs to start or reconfigure an access point.
+
+</td>
+<td width="33%" valign="top">
+
+**Encrypted end to end**<br>
+Each transfer uses a fresh random 32-byte key that travels only over the bonded Bluetooth
+link. File bytes are ChaCha20-Poly1305 frames, verified by SHA-256 at the end.
+
+</td>
+</tr>
+</table>
+
+---
+
+## How it works
+
+```
+        ┌─────────────┐   1. control channel (Wi-Fi if shared, else Bluetooth RFCOMM)   ┌─────────────┐
+        │   Android   │ ◄──────────────────────────────────────────────────────────► │    Linux    │
+        │             │   2. "hotspot starting"  ─────────────────────────────────────► │             │
+        │  hotspot ON │                                       laptop starts scanning     │  nmcli scan │
+        │             │   3. SSID + password  ─────────────────────────────────────────► │  joins by   │
+        │             │                                                                  │  SSID       │
+        │             │   4. encrypted TCP stream (port 51117) ◄══════════════════════► │             │
+        └─────────────┘   5. SHA-256 ack, hotspot off, laptop's old Wi-Fi restored       └─────────────┘
 ```
 
-## Requirements
+### Reaching the other device
 
-- Linux with GTK 4.10 or newer
-- BlueZ and a Bluetooth adapter
-- NetworkManager (`nmcli`)
-- A Secret Service implementation, such as GNOME Keyring
-- Rust stable toolchain (for building)
+Both sides try the same ladder, cheapest and fastest first, and stop at the first rung that
+answers as a verified Voltless peer:
 
-On Ubuntu/Debian, install the build dependencies with:
+| # | Method | Notes |
+|---|---|---|
+| 1 | **Last known Wi-Fi endpoint** | Short timeout; skipped when the device has no network |
+| 2 | **mDNS discovery** (`_voltless-ctrl._tcp`) | Finds the peer by its persistent device ID, never by IP |
+| 3 | **Bluetooth, SDP-advertised channel** | Asks the phone's SDP server which RFCOMM channel Voltless is on |
+| 4 | **Bluetooth, BlueZ profile connect** | Uses BlueZ's cached service record |
+| 5 | **Bluetooth, channel probe (1–30)** | Last resort; channels speaking another protocol are dropped after two non-JSON lines |
+
+Every channel, whatever the transport, starts with the same `Hello` / `HelloAck` exchange so
+identity is verified the same way everywhere. On Bluetooth, both ends say `Hello` immediately
+(neither side has to guess who dialled), and a bonded device that comes back with a new ID
+— for example after reinstalling the app — is adopted rather than refused.
+
+### Sending from Android → laptop
+
+1. You pick a file. **Three things start at once:** the SHA-256 checksum, the control link, and
+   — when the phone is not on Wi-Fi, or the link had to come over Bluetooth — the **hotspot**.
+2. The moment the link is up the phone sends `HotspotStarting`, so the laptop begins scanning
+   for the SSID *while the phone is still finishing*.
+3. The phone sends the request with the SSID and password. The laptop joins the hotspot by
+   SSID (a hidden profile, so it doesn't wait for a scan result), opens its listener and
+   replies `ReceiveReady`.
+4. The phone dials the laptop and uploads. The laptop verifies the SHA-256, acks, and restores
+   whatever Wi-Fi connection it had before. The phone switches off the hotspot only if it was
+   the one that started it.
+
+### Sending from laptop → Android
+
+1. The laptop hashes the file and sends an offer. The phone asks you to accept (or auto-accepts).
+2. If the devices share a network, the laptop connects straight away. Otherwise the phone starts
+   its hotspot — in parallel with its reply when auto-accept is on — and the laptop joins it.
+3. The laptop streams the file; the phone verifies and acks.
+
+---
+
+## Features
+
+### Transfer
+
+- Share from any Android app (**Share → Voltless**) or use **Send file** in the app.
+- Drag a file onto the laptop window, or pick one with the file chooser.
+- Streaming transfer: files are never loaded into memory.
+- Cancel from either side; a failure on one side is reported with its reason on the other.
+- Received files go to `~/Downloads` on Linux (configurable) and `Downloads/Voltless` on
+  Android (or a folder you choose). Name collisions get a numeric suffix; nothing is overwritten.
+
+### Connectivity
+
+- Persistent device identity: devices are recognised by a random UUID, never by MAC, SSID or IP,
+  so MAC randomisation, new DHCP leases and hotspot renames don't break pairing.
+- Wi-Fi first with automatic Bluetooth fallback, and the reverse wake-up path described above.
+- Radios on demand: the laptop turns Wi-Fi and Bluetooth on (including clearing `rfkill` soft
+  blocks) when it needs them, with a **Turn on Wi-Fi & Bluetooth** button in Settings. The phone
+  turns Bluetooth on if it can; it never switches Wi-Fi on, because it is the hotspot side.
+- Patient hotspot join: background `nmcli` rescans start the instant the phone signals, the
+  laptop joins by SSID, falls back to a scan-based join, and tries the phone's endpoint before
+  ever reporting an `nmcli` failure.
+
+### Security
+
+- Transfers are authenticated and encrypted with ChaCha20-Poly1305; each direction uses its own
+  nonce space, and a connection is only accepted once its first frame authenticates.
+- Bluetooth sockets are secure (bonded and encrypted).
+- The laptop stores the registered device in the system keyring (Secret Service); the optional
+  manual hotspot password on Android is sealed with an Android Keystore key.
+- Filenames are reduced to a bare name, hashes and session IDs are validated, and the Wi-Fi
+  profile Voltless created is deleted again afterwards. Profiles you already had are never touched.
+
+### Designed to be light
+
+| Principle | What it means |
+|---|---|
+| **Bluetooth for idle** | The always-on part is a Bluetooth listener, not a Wi-Fi radio |
+| **Hotspot only while sending** | Started for the transfer, stopped afterwards (only if Voltless started it) |
+| **Work in parallel** | Checksum, link set-up and hotspot start overlap instead of queueing |
+| **Skip what can't work** | No Wi-Fi look-up when the laptop has no network; no hotspot when a shared LAN exists |
+| **Bounded scanning** | Rescan bursts stop as soon as the join succeeds, fails or is cancelled |
+
+---
+
+## Getting started
+
+### Requirements
+
+**Linux**
+
+| | |
+|---|---|
+| **Architecture** | x86-64 |
+| **Toolkit** | GTK 4.10 or newer |
+| **Bluetooth** | BlueZ and a Bluetooth adapter |
+| **Network** | NetworkManager (`nmcli`) |
+| **Keyring** | A Secret Service provider (GNOME Keyring, KWallet, …) |
+| **Optional** | `rfkill`, used to clear soft-blocked radios |
+
+**Android**
+
+| | |
+|---|---|
+| **Version** | Android 10 (API 29) or newer |
+| **Hotspot control** | [Shizuku](https://shizuku.rikka.app/) running and authorised for Voltless — starting a hotspot normally requires a privileged API |
+| **No Shizuku?** | Settings → Hotspot → *local-only hotspot* works as a fallback on many devices |
+
+### First run
+
+1. **Pair** the phone and the laptop in your normal Bluetooth settings.
+2. **Start Voltless on the laptop.** It registers its Bluetooth profile and advertises itself on
+   the local network.
+3. **Open Voltless on the phone**, grant the permissions it asks for, and start Shizuku.
+   In *Settings → Hotspot* choose *Grant* for Shizuku.
+4. **Send a file** from either side. The first successful handshake registers the other device
+   automatically; there is nothing to configure.
+
+If the phone isn't found automatically, enter its Bluetooth address in the laptop's *Settings*
+(Android: *Settings → About phone → Bluetooth address*), or choose the laptop in the phone's
+*Settings → Laptop*.
+
+---
+
+## Building
+
+> **Note:** this code base is under active development. Expect rough edges and report build
+> errors as issues.
+
+### Linux
 
 ```bash
-sudo apt-get install build-essential pkg-config libgtk-4-dev libglib2.0-dev libdbus-1-dev
-```
+# Debian / Ubuntu
+sudo apt install build-essential pkg-config libgtk-4-dev libglib2.0-dev libdbus-1-dev
 
-## Build
-
-```bash
+cd Voltless-archbook-daemon
 cargo build --release
-```
-
-The executable is written to `target/release/airdrop-lan`.
-
-Run it with:
-
-```bash
 ./target/release/airdrop-lan
 ```
 
-## GitHub Actions artifacts and releases
+The workflow in `.github/workflows/build.yml` builds the optimised binary on every push and
+attaches `voltless-linux-x86_64.tar.gz` plus a SHA-256 checksum to tagged releases (`v*`).
+The binary is dynamically linked and expects GTK, GLib, BlueZ and D-Bus on the host.
 
-The workflow in `.github/workflows/build.yml` runs on pushes to `main`, pull
-requests, and manual dispatches. It checks formatting, restores a Rust dependency
-and build-artifact cache, builds the optimized Linux executable, and uploads
-`voltless-linux-x86_64.tar.gz` with a SHA-256 checksum as a workflow artifact.
-The cache is keyed using the resolved dependency lockfile; CI generates that file
-when it is missing. For reproducible dependency versions across runs, generate
-`Cargo.lock` locally and commit it with the application source.
+### Android
 
-To publish a GitHub Release, push a version tag beginning with `v`, for example:
+Push the `Voltless-android-app` folder as a repository root; `.github/workflows/build-apk.yml`
+builds `app-release.apk` and uploads it as the `Voltless-release-apk` artifact. Kotlin,
+Jetpack Compose (Material 3), `minSdk 29`, `targetSdk 35`, with Shizuku as the only
+notable third-party dependency.
+
+---
+
+## Troubleshooting
+
+### Bluetooth won't connect
+
+Run the bundled diagnostic from the laptop. It needs only Python 3 and BlueZ:
 
 ```bash
-git tag v0.1.0
-git push origin v0.1.0
+python3 Voltless-archbook-daemon/tools/voltless-btdiag.py AA:BB:CC:DD:EE:FF
+python3 Voltless-archbook-daemon/tools/voltless-btdiag.py AA:BB:CC:DD:EE:FF --probe
 ```
 
-The workflow attaches the archive and checksum to the corresponding GitHub
-Release. The Linux artifact is dynamically linked and expects the runtime GTK,
-GLib, BlueZ/D-Bus and other system libraries to be installed on the target
-machine; it is not an AppImage or a fully static executable.
+It prints, step by step, what `bluetoothctl` knows about the phone, which RFCOMM channel the
+phone's SDP server reports for Voltless, and the raw reply to a `Hello`. How to read it:
 
-## Transfer flow
+| What you see | What it means |
+|---|---|
+| `Voltless RFCOMM channel(s): NONE` | The phone is reachable but the app's Bluetooth listener isn't running — open Voltless on the phone |
+| `reply to Hello: … "accepted":false` | The phone remembers a different laptop ID. Use a current build (Bluetooth now adopts the new ID), or *Forget* the laptop on the phone once |
+| `peer closed the connection` / reset | Neither side sent the first message, or the wrong channel was reached — update both apps to the same version |
+| Bytes that aren't JSON on a channel | You are talking to another service on the phone; channels like this are skipped automatically |
 
-One persistent Bluetooth RFCOMM control channel (either side may open it; the
-newest connection wins) carries newline-delimited JSON messages, each tagged
-with a `session_id`. See `src/protocol.rs` for the authoritative description.
-Android is always the hotspot provider, Linux always the Wi-Fi client.
+### The laptop can't join the hotspot
 
-**Linux -> Android**
+- Make sure the laptop's Wi-Fi isn't hard-blocked: `rfkill list`.
+- The status line shows `nmcli`'s actual error text; a wrong or missing password usually means
+  the phone's hotspot credentials couldn't be read — enter them manually under *Settings →
+  Hotspot* on Android.
+- Some phone vendors hide the real hotspot configuration from Shizuku; the manual SSID/password
+  override exists for exactly that case.
 
-1. Linux hashes the file and sends `SendOffer` (with the session key and a hint
-   of its own Wi-Fi address).
-2. The phone asks its user, then replies `Accept` and `HotspotInfo` (its
-   listening endpoint). If both are on the same network it sends no
-   credentials; if Linux cannot reach that endpoint within a few seconds, the
-   phone starts its hotspot and sends a second `HotspotInfo` with SSID and
-   password, which Linux joins.
-3. Linux dials the phone (TCP 51117) and streams ChaCha20-Poly1305 frames.
-4. The phone returns a SHA-256 ack; Linux verifies it, then both send `Done`.
+### The phone doesn't start its hotspot
 
-**Android -> Linux**
+Check that Shizuku is running and Voltless is authorised in it (*Settings → Hotspot* shows the
+state). Without Shizuku, switch the method to *local-only hotspot* and grant the *Nearby
+devices* (Android 13+) or location (older) permission.
 
-1. The phone sends `ReceiveRequest` (metadata, session key, hotspot details
-   and a hint of its own address).
-2. Linux auto-accepts, joins the hotspot if it is not already on a shared
-   network (if the request had no credentials and the subnets differ, it
-   answers `Reject("hotspot-required")` and the phone re-sends with
-   credentials), listens on its Wi-Fi address, and replies `ReceiveReady`.
-3. The phone dials Linux and uploads; Linux accepts only a connection whose
-   first frame authenticates, verifies the SHA-256 and acks.
-4. The Wi-Fi connection that was active before is restored on every exit path.
+---
 
-## Current scope
+## Protocol
 
-- Linux never starts a hotspot; the Android peer does that.
-- Incoming offers are accepted automatically into `~/Downloads` (a numeric
-  suffix is added on name collisions).
-- The Android peer must implement the same control protocol (see the
-  companion `Voltless-master` project).
+Control messages are newline-delimited JSON, one object per line, in serde's externally tagged
+form (`{"Accept":{"session_id":"…"}}`). The authoritative description is the module comment in
+`src/protocol.rs`; `protocol/Protocol.kt` mirrors it field for field.
+
+| Item | Value |
+|---|---|
+| RFCOMM service UUID | `7b1a9b5c-2b7e-4b9b-9b1a-7f3c1e2d4a01` |
+| Wi-Fi control | TCP **51118**, mDNS `_voltless-ctrl._tcp` with TXT `id`, `name`, `transports` |
+| Transfer | TCP **51117** |
+| Frames | `u32 BE length ‖ ChaCha20-Poly1305(ciphertext ‖ tag)`, ≤ 64 KiB plaintext, empty frame = EOF |
+| Nonce | 8-byte LE counter, 3 zero bytes, direction byte (uploader `1`, downloader `0`) |
+| Integrity | Receiver sends one ack frame with the lower-case hex SHA-256 it computed |
+| Key | 32 random bytes, generated by the uploader, sent only in its initiating message |
+
+| Message | Direction | Purpose |
+|---|---|---|
+| `Hello` / `HelloAck` | both | Identity exchange on every new channel |
+| `SendOffer` | laptop → phone | "I have a file for you" (metadata + key) |
+| `ReceiveRequest` | phone → laptop | "I want to push a file to you" (metadata + key + hotspot details) |
+| `HotspotStarting` | phone → laptop | Sent *before* the hotspot is up: start scanning now |
+| `HotspotInfo` | phone → laptop | The phone's endpoint and, when needed, SSID and password |
+| `ReceiveReady` | laptop → phone | The laptop's listening endpoint |
+| `Accept` / `Reject` / `Cancel` / `Done` | either | Session outcome; `Reject("hotspot-required")` asks for credentials |
+
+Older builds that don't know `HotspotStarting` ignore it safely.
+
+---
+
+## Repository layout
+
+```
+Voltless-archbook-daemon/        Linux app (Rust, GTK4)
+  src/main.rs                    GTK application and UI
+  src/controller.rs              Link ladder, handshakes, both transfer flows
+  src/bluetooth.rs               BlueZ RFCOMM profile, SDP lookup, direct channels
+  src/wifi.rs  wifi_control.rs   NetworkManager (nmcli) and the Wi-Fi control listener
+  src/discovery.rs               mDNS advertise / discover
+  src/identity.rs  keyring.rs    Persistent device IDs and Secret Service storage
+  src/transfer.rs  protocol.rs   Encrypted streaming; wire format
+  tools/voltless-btdiag.py       Bluetooth diagnostic
+
+Voltless-android-app/            Android app (Kotlin, Compose)
+  protocol/                      ControlMsg and wire constants
+  bluetooth/                     RFCOMM listener / connector, control channel
+  wifi/                          NSD advertise + discover, TCP control link
+  hotspot/                       Shizuku bridge, privileged shell service, HotspotManager
+  transfer/                      Framing, streaming upload / download, SHA-256
+  core/                          TransferEngine, foreground service, prefs, notifications
+  ui/                            Home, Settings, theme
+```
+
+---
+
+## Current limitations
+
+- Linux and Android only; one registered device at a time; English interface only.
+- No resume, folders, multi-file queue or IPv6.
+- Hotspot start needs Shizuku (or the local-only fallback); vendors that hide the hotspot
+  configuration need the manual SSID/password override.
+- The hotspot password is sent over the bonded Bluetooth link, so it is only as confidential
+  as that link.
+- The sender reads each file twice (once to hash, once to upload) because the receiver needs
+  the hash up front.
+- The project has not yet been verified end to end on a wide range of hardware.
+
+---
+
+## Licence
+
+Licence to be added by the project owner.
+
+---
+
+<div align="center">
+<br>
+<sub>Voltless. Bluetooth to wake it, Wi-Fi to move it.</sub>
+</div>
