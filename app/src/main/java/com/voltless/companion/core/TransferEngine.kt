@@ -277,7 +277,7 @@ class TransferEngine(
             } finally { watcher.cancel() }
 
             runCatching { ctl.send(ControlMsg.Done(s.id, true, "ok")) }
-            finish(true, true, m, "Sent to ${device.name ?: "laptop"}", null)
+            finish(true, true, m, "Sent to ${prefs.deviceName.value ?: "laptop"}", null)
         } catch (e: Throwable) {
             handleFailure(e, s, chan, true, meta)
         } finally {

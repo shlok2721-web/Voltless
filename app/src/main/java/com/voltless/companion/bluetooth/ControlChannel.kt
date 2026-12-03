@@ -29,7 +29,7 @@ interface RemoteDevice {
 }
 
 class BluetoothRemote(val device: BluetoothDevice) : RemoteDevice {
-    @android.annotation.SuppressLint("MissingPermission")
+    @get:android.annotation.SuppressLint("MissingPermission")
     override val name: String get() = runCatching { device.name }.getOrNull() ?: "laptop"
     override val id: String get() = device.address
     override val transport: String get() = "bluetooth"
