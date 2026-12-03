@@ -15,12 +15,18 @@ use chacha20poly1305::aead::{generic_array::GenericArray, Aead, KeyInit};
 use chacha20poly1305::ChaCha20Poly1305;
 use sha2::{Digest, Sha256};
 use std::path::Path;
+use std::time::Duration;
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
 
 const CHUNK: usize = 64 * 1024;
+/// A connection that has not produced an authenticated first frame within
+/// this long is treated as a stray and dropped.
+const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(10);
+/// Longest we wait for the next data frame once a transfer is running.
+const FRAME_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const AEAD_TAG_LEN: usize = 16;
 const DIR_UPLOADER: u8 = 1; // whoever is pushing file bytes
 const DIR_DOWNLOADER: u8 = 0; // whoever sends the single ack frame
@@ -133,7 +139,7 @@ pub async fn send_file(
     };
     let ack_hex = String::from_utf8_lossy(&ack).to_string();
     let our_hex = hex::encode(hasher.finalize());
-    if ack_hex != our_hex {
+    if !ack_hex.eq_ignore_ascii_case(&our_hex) {
         return Err(anyhow!(
             "integrity check failed: receiver computed {ack_hex}, sender computed {our_hex}"
         ));
@@ -141,17 +147,56 @@ pub async fn send_file(
     Ok(())
 }
 
-/// Receive a file into `dest`, verifying it against `expected_sha256`, then
-/// send back our own computed hash as an ack frame.
-pub async fn receive_file(
-    stream: TcpStream,
+/// Listen on `listener` until a peer connects AND proves it knows the session
+/// key by sending a first frame that authenticates. Connections that fail
+/// that test (port scanners, other hosts on the same network) are dropped and
+/// listening continues, so a stray connection can never abort a transfer.
+///
+/// The authenticated stream is then received into `dest`, verified against
+/// `expected_sha256`, and acknowledged with our own computed hash.
+#[allow(clippy::too_many_arguments)]
+pub async fn accept_and_receive_file(
+    listener: TcpListener,
     key: [u8; 32],
     expected_size: u64,
     expected_sha256: &str,
     dest: &Path,
     progress: mpsc::UnboundedSender<f64>,
-    cancel: watch::Receiver<bool>,
+    mut cancel: watch::Receiver<bool>,
+    accept_timeout: Duration,
 ) -> Result<()> {
+    let cipher = cipher_from_key(&key);
+    let deadline = tokio::time::Instant::now() + accept_timeout;
+
+    let (stream, first_chunk, in_ctr) = loop {
+        if *cancel.borrow() {
+            return Err(anyhow!("transfer cancelled"));
+        }
+        let (mut stream, _peer) = tokio::select! {
+            _ = cancel.changed() => return Err(anyhow!("transfer cancelled")),
+            accepted = tokio::time::timeout_at(deadline, listener.accept()) => match accepted {
+                Ok(result) => result?,
+                Err(_) => return Err(anyhow!("timed out waiting for the phone to connect")),
+            },
+        };
+        let _ = stream.set_nodelay(true);
+
+        let mut ctr = 0u64;
+        let first = tokio::select! {
+            _ = cancel.changed() => return Err(anyhow!("transfer cancelled")),
+            result = tokio::time::timeout(
+                FIRST_FRAME_TIMEOUT,
+                read_frame(&mut stream, &cipher, &mut ctr, DIR_UPLOADER),
+            ) => result,
+        };
+        if let Ok(Ok(chunk)) = first {
+            break (stream, chunk, ctr);
+        }
+        // Not authenticated: drop this connection and keep listening.
+    };
+    drop(listener);
+
+    // Only now that a peer has proven it knows the key do we touch the disk.
     // Refuse to truncate an existing file in the destination directory.
     let file = tokio::fs::OpenOptions::new()
         .write(true)
@@ -167,6 +212,8 @@ pub async fn receive_file(
         file,
         progress,
         cancel,
+        Some(first_chunk),
+        in_ctr,
     )
     .await;
 
@@ -178,6 +225,7 @@ pub async fn receive_file(
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn receive_file_into(
     mut stream: TcpStream,
     key: [u8; 32],
@@ -186,10 +234,11 @@ async fn receive_file_into(
     mut file: File,
     progress: mpsc::UnboundedSender<f64>,
     mut cancel: watch::Receiver<bool>,
+    mut pending: Option<Vec<u8>>,
+    mut in_ctr: u64,
 ) -> Result<()> {
     let cipher = cipher_from_key(&key);
     let mut out_ctr = 0u64;
-    let mut in_ctr = 0u64;
 
     let mut hasher = Sha256::new();
     let mut received: u64 = 0;
@@ -199,9 +248,18 @@ async fn receive_file_into(
         if *cancel.borrow() {
             return Err(anyhow!("transfer cancelled"));
         }
-        let chunk = tokio::select! {
-            _ = cancel.changed() => return Err(anyhow!("transfer cancelled")),
-            result = read_frame(&mut stream, &cipher, &mut in_ctr, DIR_UPLOADER) => result?,
+        let chunk = match pending.take() {
+            Some(chunk) => chunk,
+            None => tokio::select! {
+                _ = cancel.changed() => return Err(anyhow!("transfer cancelled")),
+                result = tokio::time::timeout(
+                    FRAME_IDLE_TIMEOUT,
+                    read_frame(&mut stream, &cipher, &mut in_ctr, DIR_UPLOADER),
+                ) => match result {
+                    Ok(frame) => frame?,
+                    Err(_) => return Err(anyhow!("timed out waiting for data from the phone")),
+                },
+            },
         };
         if chunk.is_empty() {
             break;
@@ -246,7 +304,7 @@ async fn receive_file_into(
         }
     }
 
-    if our_hex != expected_sha256 {
+    if !our_hex.eq_ignore_ascii_case(expected_sha256) {
         return Err(anyhow!(
             "integrity check failed: expected {expected_sha256}, got {our_hex}"
         ));

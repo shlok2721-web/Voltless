@@ -22,7 +22,12 @@ use anyhow::{anyhow, Context, Result};
 use bluer::rfcomm::{Profile, ProfileHandle, Stream as RfcommStream};
 use bluer::{Adapter, Address, Device, Session};
 use futures::StreamExt;
+use std::time::Duration;
 use uuid::Uuid;
+
+/// How long `connect` waits for BlueZ to hand over the RFCOMM socket after
+/// `connect_profile` succeeded.
+const CONNECT_HANDOFF_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Custom UUID identifying our control protocol. Pick any UUID you like, but
 /// keep it fixed across the Linux and future Android implementations.
@@ -149,10 +154,11 @@ impl BtControl {
             .await
             .context("failed to connect control profile")?;
 
-        let req = self
-            .profile_handle
-            .next()
+        // `connect_profile` returning does not guarantee BlueZ hands us the
+        // socket; never wait on it forever.
+        let req = tokio::time::timeout(CONNECT_HANDOFF_TIMEOUT, self.profile_handle.next())
             .await
+            .map_err(|_| anyhow!("timed out waiting for the phone's RFCOMM connection"))?
             .ok_or_else(|| anyhow!("profile handle closed before connection arrived"))?;
         req.accept().context("failed to accept RFCOMM connection")
     }

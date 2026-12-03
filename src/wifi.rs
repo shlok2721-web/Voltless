@@ -6,9 +6,8 @@
 //! current connection or joins an existing network Android is hosting.
 
 use anyhow::{anyhow, Context, Result};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
-use tokio::net::TcpStream;
 use tokio::process::Command;
 
 /// A snapshot of "what is Linux's Wi-Fi doing right now", rich enough to
@@ -22,6 +21,8 @@ pub struct WifiStatus {
     pub ssid: Option<String>,
     pub bssid: Option<String>,
     pub ip: Option<IpAddr>,
+    /// Prefix length of `ip` (the `24` in `192.168.1.5/24`).
+    pub prefix: Option<u8>,
 }
 
 /// What to restore once a temporary hotspot join is torn down.
@@ -85,6 +86,16 @@ pub async fn enable_radio() -> Result<()> {
     Err(anyhow!("Wi-Fi radio did not report enabled in time"))
 }
 
+/// Whether an nmcli device STATE column means "fully connected". Terse
+/// `nmcli device` output prints the word (`connected`, possibly followed by
+/// a qualifier such as `connected (externally)`), while `device show` prints
+/// the numeric form (`100 (connected)`); accept both so a change of nmcli
+/// output style cannot make a live connection look down.
+fn is_connected_state(state: &str) -> bool {
+    let state = state.trim();
+    state.starts_with("connected") || state.starts_with("100")
+}
+
 /// First device nmcli reports as a connected Wi-Fi adapter, if any.
 async fn connected_wifi_iface() -> Result<Option<String>> {
     let out = Command::new("nmcli")
@@ -95,7 +106,7 @@ async fn connected_wifi_iface() -> Result<Option<String>> {
     let text = String::from_utf8_lossy(&out.stdout);
     for line in text.lines() {
         let fields = split_terse(line);
-        if fields.len() >= 3 && fields[1] == "wifi" && fields[2].starts_with("100") {
+        if fields.len() >= 3 && fields[1] == "wifi" && is_connected_state(&fields[2]) {
             return Ok(Some(fields[0].clone()));
         }
     }
@@ -122,6 +133,7 @@ pub async fn current_status() -> Result<WifiStatus> {
 
     let mut connection_name = None;
     let mut ip = None;
+    let mut prefix = None;
     let out = Command::new("nmcli")
         .args([
             "-t",
@@ -140,8 +152,10 @@ pub async fn current_status() -> Result<WifiStatus> {
                 connection_name = Some(rest.to_string());
             }
         } else if let Some(rest) = line.strip_prefix("IP4.ADDRESS[1]:") {
-            let ip_str = rest.split('/').next().unwrap_or("");
+            let mut parts = rest.split('/');
+            let ip_str = parts.next().unwrap_or("");
             ip = ip_str.parse::<IpAddr>().ok();
+            prefix = parts.next().and_then(|p| p.trim().parse::<u8>().ok());
         }
     }
 
@@ -177,6 +191,7 @@ pub async fn current_status() -> Result<WifiStatus> {
         ssid,
         bssid,
         ip,
+        prefix,
     })
 }
 
@@ -196,14 +211,21 @@ pub fn matches_registered_hotspot(
     false
 }
 
-/// Opens (and immediately drops) a TCP connection to `ip:port` as a
-/// liveness probe, used before committing to a "fast path, no hotspot
-/// needed" decision.
-pub async fn endpoint_reachable(ip: &str, port: u16, timeout: Duration) -> bool {
-    matches!(
-        tokio::time::timeout(timeout, TcpStream::connect((ip, port))).await,
-        Ok(Ok(_))
-    )
+/// Whether `other_ip` (an IPv4 literal) lies inside the subnet of this
+/// machine's current Wi-Fi address. Used to detect that both ends are already
+/// on the same network, in which case no hotspot join is needed.
+pub fn shares_subnet(status: &WifiStatus, other_ip: &str) -> bool {
+    let (Some(IpAddr::V4(mine)), Some(prefix)) = (status.ip, status.prefix) else {
+        return false;
+    };
+    let Ok(other) = other_ip.parse::<Ipv4Addr>() else {
+        return false;
+    };
+    if prefix == 0 || prefix > 32 {
+        return false;
+    }
+    let mask = u32::MAX << (32 - u32::from(prefix));
+    (u32::from(mine) & mask) == (u32::from(other) & mask)
 }
 
 /// Records enough of the current network state to restore it later.
@@ -214,7 +236,10 @@ pub async fn snapshot() -> Result<NetworkSnapshot> {
     })
 }
 
-/// Name of whatever connection is currently active (loopback excluded).
+/// Name of the active Wi-Fi connection, if any. Only the Wi-Fi profile is
+/// worth restoring: Ethernet, VPNs and the like are never touched by a
+/// hotspot join, so reactivating them afterwards would be pointless (and could
+/// even bounce a working wired link).
 async fn active_connection_name() -> Result<Option<String>> {
     let out = Command::new("nmcli")
         .args(["-t", "-f", "NAME,TYPE", "connection", "show", "--active"])
@@ -223,7 +248,7 @@ async fn active_connection_name() -> Result<Option<String>> {
         .context("failed to invoke nmcli")?;
     for line in String::from_utf8_lossy(&out.stdout).lines() {
         let fields = split_terse(line);
-        if fields.len() >= 2 && fields[1] != "loopback" {
+        if fields.len() >= 2 && fields[1] == "802-11-wireless" {
             return Ok(Some(fields[0].clone()));
         }
     }
@@ -245,13 +270,22 @@ async fn connection_profile_exists(name: &str) -> Result<bool> {
 /// brand-new connection profile to do so (meaning it's ours to clean up
 /// afterward) or `false` if it reused an existing, user-owned profile
 /// (meaning we must leave it alone when we're done).
-pub async fn connect_to_hotspot(ssid: &str, password: &str) -> Result<bool> {
+///
+/// `password` is `None` (or empty) for an open network.
+pub async fn connect_to_hotspot(ssid: &str, password: Option<&str>) -> Result<bool> {
     // Fail safe: if we can't tell whether the profile already existed,
     // assume it did, so a lookup failure never causes us to delete
     // something the user created.
     let existed_before = connection_profile_exists(ssid).await.unwrap_or(true);
-    let status = Command::new("nmcli")
-        .args(["device", "wifi", "connect", ssid, "password", password])
+    let mut cmd = Command::new("nmcli");
+    cmd.args(["device", "wifi", "connect", ssid]);
+    if let Some(password) = password.filter(|p| !p.is_empty()) {
+        cmd.args(["password", password]);
+    }
+    // If the caller gives up (cancel / timeout) the join must not keep going
+    // in the background and surprise us after we have "restored" the network.
+    cmd.kill_on_drop(true);
+    let status = cmd
         .status()
         .await
         .context("failed to invoke nmcli")?;
