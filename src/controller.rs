@@ -13,9 +13,7 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use tokio::io::{
-    AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
-};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
@@ -119,7 +117,9 @@ pub async fn run_controller(
     let wifi_listener = match WifiListener::bind().await {
         Ok(l) => Some(l),
         Err(e) => {
-            let _ = ui_tx.send(UiEvent::Status(format!("Wi-Fi control listener unavailable: {e}")));
+            let _ = ui_tx.send(UiEvent::Status(format!(
+                "Wi-Fi control listener unavailable: {e}"
+            )));
             None
         }
     };
@@ -137,13 +137,14 @@ pub async fn run_controller(
     };
 
     // A manually configured address (Settings) wins over the keyring entry.
-    let mut device_addr: Option<Address> = match settings::load().bt_mac.and_then(|m| m.trim().parse().ok()) {
-        Some(a) => Some(a),
-        None => match keyring::load_device().await {
-            Ok(Some((mac, _name))) => mac.parse().ok(),
-            _ => None,
-        },
-    };
+    let mut device_addr: Option<Address> =
+        match settings::load().bt_mac.and_then(|m| m.trim().parse().ok()) {
+            Some(a) => Some(a),
+            None => match keyring::load_device().await {
+                Ok(Some((mac, _name))) => mac.parse().ok(),
+                _ => None,
+            },
+        };
 
     // The registered device's persistent ID, if one has completed a
     // handshake before. Updated whenever a handshake succeeds.
@@ -540,9 +541,19 @@ async fn ensure_link_any(
     let _ = ui_tx.send(UiEvent::Status("Looking for your phone on Wi-Fi...".into()));
     let wifi_note = match try_wifi(me, *device_id).await {
         Ok(Some((ch, peer, endpoint))) => {
-            record_peer(&peer, "wifi", Some(&endpoint.to_string()), device_id, device_addr).await;
+            record_peer(
+                &peer,
+                "wifi",
+                Some(&endpoint.to_string()),
+                device_id,
+                device_addr,
+            )
+            .await;
             *link = Some(ch);
-            let _ = ui_tx.send(UiEvent::DeviceStatus(format!("Connected over Wi-Fi: {}", peer.name)));
+            let _ = ui_tx.send(UiEvent::DeviceStatus(format!(
+                "Connected over Wi-Fi: {}",
+                peer.name
+            )));
             return Ok(());
         }
         Ok(None) => "phone not found on Wi-Fi".to_string(),
@@ -572,14 +583,18 @@ async fn ensure_link_any(
             }
         },
     };
-    let _ = ui_tx.send(UiEvent::Status(format!("{wifi_note}; connecting over Bluetooth...")));
+    let _ = ui_tx.send(UiEvent::Status(format!(
+        "{wifi_note}; connecting over Bluetooth..."
+    )));
     let (ch, peer) = bt_link(bt, addr, me, ui_tx).await?;
     record_peer(&peer, "bluetooth", None, device_id, device_addr).await;
     if device_addr.is_none() {
         *device_addr = Some(addr);
     }
     *link = Some(ch);
-    let _ = ui_tx.send(UiEvent::DeviceStatus(format!("Connected over Bluetooth: {addr}")));
+    let _ = ui_tx.send(UiEvent::DeviceStatus(format!(
+        "Connected over Bluetooth: {addr}"
+    )));
     Ok(())
 }
 
@@ -613,7 +628,9 @@ async fn bt_link(
             }
             Err(e) => errors.push(format!("profile: {e}")),
         }
-        let _ = ui_tx.send(UiEvent::Status("Bluetooth profile connect failed; trying direct RFCOMM...".into()));
+        let _ = ui_tx.send(UiEvent::Status(
+            "Bluetooth profile connect failed; trying direct RFCOMM...".into(),
+        ));
         match bt_direct_link(bt, addr, me, ui_tx).await {
             Ok(r) => return Ok(r),
             Err(e) => errors.push(format!("direct: {e}")),
@@ -636,7 +653,9 @@ async fn bt_direct_link(
     let _ = bt.ensure_acl(addr).await;
     let mut order: Vec<u8> = match bt.find_rfcomm_channels(addr).await {
         Ok(c) if !c.is_empty() => {
-            let _ = ui_tx.send(UiEvent::Status(format!("Phone advertises Voltless on RFCOMM channel(s) {c:?}")));
+            let _ = ui_tx.send(UiEvent::Status(format!(
+                "Phone advertises Voltless on RFCOMM channel(s) {c:?}"
+            )));
             c
         }
         Ok(_) => {
@@ -646,7 +665,9 @@ async fn bt_direct_link(
             Vec::new()
         }
         Err(e) => {
-            let _ = ui_tx.send(UiEvent::Status(format!("SDP lookup failed ({e}); probing RFCOMM channels")));
+            let _ = ui_tx.send(UiEvent::Status(format!(
+                "SDP lookup failed ({e}); probing RFCOMM channels"
+            )));
             Vec::new()
         }
     };
@@ -669,10 +690,16 @@ async fn bt_direct_link(
         };
         let mut ch = ControlChannel::from_bluetooth(stream);
         // Probed (unadvertised) channels get a shorter leash.
-        let limit = if i < advertised { HANDSHAKE_TIMEOUT } else { Duration::from_millis(2500) };
+        let limit = if i < advertised {
+            HANDSHAKE_TIMEOUT
+        } else {
+            Duration::from_millis(2500)
+        };
         match tokio::time::timeout(limit, bluetooth_handshake(&mut ch, me)).await {
             Ok(Ok(peer)) => {
-                let _ = ui_tx.send(UiEvent::Status(format!("Connected over Bluetooth (RFCOMM channel {channel})")));
+                let _ = ui_tx.send(UiEvent::Status(format!(
+                    "Connected over Bluetooth (RFCOMM channel {channel})"
+                )));
                 return Ok((ch, peer));
             }
             Ok(Err(e)) => last = anyhow!("channel {channel}: {e}"),
@@ -726,7 +753,10 @@ async fn try_wifi(
         None => {
             let peers = discovery::discover(WIFI_DISCOVERY_TIMEOUT).await?;
             let mine = me.device_id;
-            let mut others: Vec<_> = peers.into_iter().filter(|p| p.device_id != Some(mine)).collect();
+            let mut others: Vec<_> = peers
+                .into_iter()
+                .filter(|p| p.device_id != Some(mine))
+                .collect();
             if others.len() == 1 {
                 let peer = others.remove(0);
                 dial_peer(&peer, me, None).await.map(Some)
@@ -801,7 +831,11 @@ async fn record_peer(
     );
     // A device first learned over Wi-Fi may tell us its Bluetooth address.
     if device_addr.is_none() {
-        if let Some(addr) = peer.bt_address.as_deref().and_then(|s| s.parse::<Address>().ok()) {
+        if let Some(addr) = peer
+            .bt_address
+            .as_deref()
+            .and_then(|s| s.parse::<Address>().ok())
+        {
             *device_addr = Some(addr);
             let _ = keyring::save_device(&addr.to_string(), &peer.name).await;
         }
@@ -987,7 +1021,9 @@ async fn client_handshake(
         return Err(anyhow!("expected HelloAck, got {reply:?}"));
     };
     if !accepted {
-        return Err(anyhow!("the peer refused the connection (unrecognized device)"));
+        return Err(anyhow!(
+            "the peer refused the connection (unrecognized device)"
+        ));
     }
     let peer_id = Uuid::parse_str(&device_id).context("peer sent a malformed device id")?;
     if let Some(expected) = expected {
@@ -1043,7 +1079,12 @@ async fn bluetooth_handshake(ch: &mut ControlChannel, me: &SelfIdentity) -> Resu
             }
         };
         match msg {
-            ControlMsg::Hello { device_id, device_name, bt_address, .. } => {
+            ControlMsg::Hello {
+                device_id,
+                device_name,
+                bt_address,
+                ..
+            } => {
                 let id = Uuid::parse_str(&device_id).context("peer sent a malformed device id")?;
                 ch.send(&ControlMsg::HelloAck {
                     session_id: crate::protocol::HANDSHAKE_SESSION.to_string(),
@@ -1054,16 +1095,30 @@ async fn bluetooth_handshake(ch: &mut ControlChannel, me: &SelfIdentity) -> Resu
                 })
                 .await
                 .context("failed to send HelloAck")?;
-                hello = Some(PeerIdentity { device_id: id, name: device_name, bt_address });
+                hello = Some(PeerIdentity {
+                    device_id: id,
+                    name: device_name,
+                    bt_address,
+                });
             }
-            ControlMsg::HelloAck { device_id, device_name, accepted, bt_address, .. } => {
+            ControlMsg::HelloAck {
+                device_id,
+                device_name,
+                accepted,
+                bt_address,
+                ..
+            } => {
                 if !accepted {
                     return Err(anyhow!(
                         "the phone refused the connection (it is an older Voltless build that remembers a different laptop; update the app or choose the laptop again in its Settings)"
                     ));
                 }
                 let id = Uuid::parse_str(&device_id).context("peer sent a malformed device id")?;
-                ack = Some(PeerIdentity { device_id: id, name: device_name, bt_address });
+                ack = Some(PeerIdentity {
+                    device_id: id,
+                    name: device_name,
+                    bt_address,
+                });
                 // The peer's own Hello usually arrives within moments; do not
                 // wait long for it though (older peers never send one).
                 limit = limit.min(tokio::time::Instant::now() + PEER_HELLO_GRACE);
@@ -1071,7 +1126,8 @@ async fn bluetooth_handshake(ch: &mut ControlChannel, me: &SelfIdentity) -> Resu
             _ => {} // anything else before the handshake completes is not ours
         }
     }
-    ack.or(hello).ok_or_else(|| anyhow!("handshake produced no peer identity"))
+    ack.or(hello)
+        .ok_or_else(|| anyhow!("handshake produced no peer identity"))
 }
 
 const PEER_HELLO_GRACE: Duration = Duration::from_millis(1500);

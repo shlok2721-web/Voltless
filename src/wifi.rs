@@ -71,7 +71,10 @@ pub async fn radio_enabled() -> Result<bool> {
 pub async fn enable_radio() -> Result<()> {
     // A soft rfkill block makes `nmcli radio wifi on` appear to succeed while
     // the radio stays down, so clear it first (harmless if rfkill is absent).
-    let _ = Command::new("rfkill").args(["unblock", "wifi"]).status().await;
+    let _ = Command::new("rfkill")
+        .args(["unblock", "wifi"])
+        .status()
+        .await;
     let status = Command::new("nmcli")
         .args(["radio", "wifi", "on"])
         .status()
