@@ -20,7 +20,7 @@ Push the contents of this folder as the repository root; `.github/workflows/buil
 ## Layout
 
 ```
-protocol/    ControlMsg (serde-compatible JSON), constants
+protocol/    ControlMsg (serde-compatible JSON, mirrors src/protocol.rs), constants
 bluetooth/   RFCOMM listener/connector, newline-JSON channel
 hotspot/     Shizuku bridge + ShellUserService, HotspotManager (Shizuku / local-only)
 transfer/    ChaCha20-Poly1305 framing, streaming upload/download, SHA-256
@@ -28,4 +28,4 @@ core/        TransferEngine (both flows), service, notifications, prefs, storage
 ui/          Home, Settings, theme
 ```
 
-Read `docs/COMPATIBILITY.md` for the protocol mapping, hotspot limitations, security review and the **Linux-side changes still required** (notably handling `HotspotInfo` for Android-initiated transfers).
+Read `docs/COMPATIBILITY.md` for the protocol mapping, hotspot limitations and security review. The protocol is now identical to the current Linux sources (`src/protocol.rs`).

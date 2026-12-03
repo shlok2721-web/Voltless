@@ -48,9 +48,16 @@ object Net {
     fun preferredEndpointIp(ctx: Context, reuseWifi: Boolean): String? =
         hotspotAddress(ctx)?.hostAddress ?: if (reuseWifi) wifiClientAddress(ctx)?.hostAddress else null
 
-    /** True if [ip] lies inside a subnet this phone is directly attached to (hotspot or Wi-Fi). */
-    fun isOnLocalSubnet(ip: String): Boolean {
-        val target = try { InetAddress.getByName(ip) as? Inet4Address } catch (_: Exception) { null } ?: return false
+    private val IPV4_LITERAL = Regex("^\\d{1,3}(\\.\\d{1,3}){3}$")
+
+    /**
+     * This phone's own IPv4 address on the subnet that contains [ip] (hotspot or Wi-Fi), or null if [ip] is not on a
+     * network we are directly attached to. Only IPv4 literals are accepted, so an untrusted peer can never make this
+     * trigger a DNS lookup.
+     */
+    fun localAddressOnSubnetOf(ip: String): String? {
+        if (!IPV4_LITERAL.matches(ip)) return null
+        val target = try { InetAddress.getByName(ip) as? Inet4Address } catch (_: Exception) { null } ?: return null
         val t = target.address.fold(0) { a, b -> (a shl 8) or (b.toInt() and 0xff) }
         for (ni in ifaces()) {
             if (IGNORE.matches(ni.name) || !runCatching { ni.isUp }.getOrDefault(false)) continue
@@ -60,9 +67,12 @@ object Net {
                 if (p !in 1..32) continue
                 val mask = if (p == 32) -1 else (-1 shl (32 - p))
                 val m = a.address.fold(0) { x, b -> (x shl 8) or (b.toInt() and 0xff) }
-                if ((m and mask) == (t and mask)) return true
+                if ((m and mask) == (t and mask)) return a.hostAddress
             }
         }
-        return false
+        return null
     }
+
+    /** True if [ip] lies inside a subnet this phone is directly attached to (hotspot or Wi-Fi). */
+    fun isOnLocalSubnet(ip: String): Boolean = localAddressOnSubnetOf(ip) != null
 }

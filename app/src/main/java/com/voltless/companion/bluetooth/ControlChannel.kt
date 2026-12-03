@@ -15,15 +15,52 @@ import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
 
-/** Newline-delimited JSON over one RFCOMM socket. A reader coroutine feeds [inbox] so receives can time out. */
+/**
+ * Newline-delimited JSON over one RFCOMM socket. The channel is long-lived and shared: a reader coroutine routes every
+ * incoming message by `session_id`. A transfer registers its session with [session] and then sees only its own
+ * messages; everything else (new offers from the laptop, stray late messages) lands in [idle], which the engine's
+ * idle loop consumes. This lets an outgoing transfer and the idle listener use the same socket without stealing
+ * each other's messages.
+ */
 class ControlChannel(private val socket: BluetoothSocket, val remote: BluetoothDevice, scope: CoroutineScope) : Closeable {
-    private val inbox = Channel<ControlMsg>(Channel.UNLIMITED)
+    private val general = Channel<ControlMsg>(Channel.UNLIMITED)
+    private val routes = ConcurrentHashMap<String, Channel<ControlMsg>>()
     private val out = socket.outputStream
     @Volatile var isClosed = false
         private set
 
+    /** A stream of messages with a receive timeout. Closing a session inbox unregisters its route. */
+    inner class Inbox internal constructor(private val queue: Channel<ControlMsg>, private val routeKey: String?) : Closeable {
+        /** Next message, or throws IOException if the channel closed / [timeoutMs] elapsed. */
+        suspend fun recv(timeoutMs: Long = Long.MAX_VALUE): ControlMsg {
+            val r = withTimeoutOrNull(timeoutMs) { queue.receiveCatching() }
+                ?: throw IOException("Timed out waiting for the laptop")
+            return r.getOrNull() ?: throw IOException("Bluetooth control channel closed")
+        }
+
+        override fun close() {
+            if (routeKey != null) routes.remove(routeKey)
+        }
+    }
+
+    /** Messages that belong to no registered session. */
+    val idle = Inbox(general, null)
+
+    /** Registers [id]; from now on messages with this session id are delivered only to the returned inbox. */
+    fun session(id: String): Inbox {
+        val q = Channel<ControlMsg>(Channel.UNLIMITED)
+        routes[id] = q
+        return Inbox(q, id)
+    }
+
     init { scope.launch(Dispatchers.IO) { readLoop() } }
+
+    private fun dispatch(msg: ControlMsg) {
+        val q = routes[msg.sessionId]
+        if (q != null) q.trySend(msg) else general.trySend(msg)
+    }
 
     private fun readLoop() {
         try {
@@ -39,7 +76,7 @@ class ControlChannel(private val socket: BluetoothSocket, val remote: BluetoothD
                         if (line.size() > 0) {
                             val text = line.toString(Charsets.UTF_8.name())
                             line.reset()
-                            try { inbox.trySend(ControlMsg.parse(text)) }
+                            try { dispatch(ControlMsg.parse(text)) }
                             catch (e: ProtocolException) { Log.w("Voltless", "ignored control line: ${e.message}") }
                         }
                     } else {
@@ -50,7 +87,8 @@ class ControlChannel(private val socket: BluetoothSocket, val remote: BluetoothD
             }
         } catch (_: IOException) {
         } finally {
-            inbox.close()
+            general.close()
+            routes.values.forEach { it.close() }
             close()
         }
     }
@@ -58,13 +96,6 @@ class ControlChannel(private val socket: BluetoothSocket, val remote: BluetoothD
     suspend fun send(msg: ControlMsg) = withContext(Dispatchers.IO) {
         val bytes = (msg.toLine() + "\n").toByteArray(Charsets.UTF_8)
         synchronized(out) { out.write(bytes); out.flush() }
-    }
-
-    /** Next message, or throws IOException if the channel closed / [timeoutMs] elapsed. */
-    suspend fun recv(timeoutMs: Long = Long.MAX_VALUE): ControlMsg {
-        val r = withTimeoutOrNull(timeoutMs) { inbox.receiveCatching() }
-            ?: throw IOException("Timed out waiting for the laptop")
-        return r.getOrNull() ?: throw IOException("Bluetooth control channel closed")
     }
 
     override fun close() {

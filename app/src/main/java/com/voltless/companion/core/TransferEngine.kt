@@ -1,5 +1,6 @@
 package com.voltless.companion.core
 
+import android.bluetooth.BluetoothDevice
 import android.content.Context
 import android.net.Uri
 import android.os.ParcelFileDescriptor
@@ -19,6 +20,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -57,15 +59,28 @@ data class IncomingOffer(val sessionId: String, val name: String, val size: Long
 private class Session(val id: String) {
     private val closeables = CopyOnWriteArrayList<Closeable>()
     @Volatile var cancelled = false
+    /** Set when the laptop reports a failure (`Done(ok=false)`) for this session. */
+    @Volatile var remoteFailure: String? = null
     fun <T : Closeable> track(c: T): T { closeables += c; return c }
     fun abortIo() = closeables.forEach { runCatching { it.close() } }
+
+    /** Throws if the session was cancelled locally or failed on the laptop's side. */
+    fun check() {
+        if (cancelled) throw CancellationException("cancelled")
+        remoteFailure?.let { throw UserError("The laptop reported: $it") }
+    }
 }
 
 private const val ACCEPT_TIMEOUT_MS = 120_000L
-private const val DIRECT_WAIT_MS = 6_000L
+/** How long we wait for the laptop to reach us over a shared network before falling back to the hotspot. Must exceed the laptop's 4 s connect timeout. */
+private const val DIRECT_WAIT_MS = 8_000L
 private const val JOIN_WAIT_MS = 75_000L
+/** The laptop may need to join our hotspot before it can answer with `ReceiveReady`. */
+private const val READY_TIMEOUT_MS = 100_000L
+private const val CONNECT_RETRY_MS = 20_000L
 private const val OFFER_DECISION_MS = 60_000L
-private const val IDLE_CONTROL_MS = 15 * 60_000L
+/** After the final ack, how long we give the laptop's own `Done` to arrive (it can still report a late failure). */
+private const val FINAL_DONE_MS = 2_000L
 
 class TransferEngine(
     private val ctx: Context,
@@ -83,7 +98,9 @@ class TransferEngine(
     private val busyFlag = AtomicBoolean(false)
     private var job: Job? = null
     @Volatile private var session: Session? = null
-    private var decision: CompletableDeferred<Boolean>? = null
+    /** The one persistent control channel to the laptop (whichever side opened it). */
+    @Volatile private var active: ControlChannel? = null
+    @Volatile private var decision: CompletableDeferred<Boolean>? = null
     private val rng = SecureRandom()
 
     // ------------------------------------------------------------------ public API
@@ -104,21 +121,36 @@ class TransferEngine(
 
     fun dismissResult() { if (!ui.value.active) ui.value = TransferUi() }
 
-    /** Entry point for every RFCOMM connection the laptop opens to us. */
+    /**
+     * Serves one control channel for as long as it lives: either the laptop connected to us (called by [BtManager]) or
+     * we connected to it (see [obtainChannel]). While idle it handles offers from the laptop; an outgoing transfer
+     * uses the same channel through its own session route.
+     */
     suspend fun handleIncoming(chan: ControlChannel) {
+        active = chan
         try {
             while (true) {
-                when (val msg = chan.recv(IDLE_CONTROL_MS)) {
+                when (val msg = chan.idle.recv()) {
                     is ControlMsg.SendOffer -> runReceive(chan, msg)
                     is ControlMsg.ReceiveRequest ->
-                        chan.send(ControlMsg.Reject(msg.sessionId, "This phone does not serve pull requests; use Send on the phone instead."))
-                    else -> {}
+                        chan.send(ControlMsg.Reject(msg.sessionId, "This phone does not accept pull requests; use Send on the phone instead."))
+                    else -> {} // late Done/Cancel/etc. for sessions that are over
                 }
             }
         } catch (_: IOException) {
         } finally {
+            if (active === chan) active = null
             chan.close()
         }
+    }
+
+    /** Reuses the live channel to [device], or opens one (and serves it, so the laptop can also send over it). */
+    private suspend fun obtainChannel(device: BluetoothDevice): ControlChannel {
+        active?.let { if (!it.isClosed && it.remote.address.equals(device.address, ignoreCase = true)) return it }
+        val ch = bt.connect(device)
+        active = ch
+        scope.launch { handleIncoming(ch) }
+        return ch
     }
 
     // ------------------------------------------------------------------ Android -> Linux
@@ -128,7 +160,7 @@ class TransferEngine(
         session = s
         var meta = Meta(uri.lastPathSegment ?: "file", -1)
         var chan: ControlChannel? = null
-        var server: ServerSocket? = null
+        var inbox: ControlChannel.Inbox? = null
         var lease: HotspotManager.Lease? = null
         var pfd: ParcelFileDescriptor? = null
         val wake = acquireWake()
@@ -139,73 +171,116 @@ class TransferEngine(
             meta = readMeta(uri)
             val file: ParcelFileDescriptor = withContext(Dispatchers.IO) { ctx.contentResolver.openFileDescriptor(uri, "r") } ?: throw UserError("Cannot open the selected file.")
             pfd = file
-            val check = { if (s.cancelled) throw CancellationException("cancelled") }
+            val check = { s.check() }
 
             set(Phase.PREPARING, true, meta.name, meta.size, "Calculating checksum…")
             val (sha, realSize) = withContext(Dispatchers.IO) {
                 Streaming.hashStream(openStream(file, uri, s), check) { b -> progress(b, meta.size, speed, "Calculating checksum…", Phase.PREPARING) }
             }
             meta = meta.copy(size = realSize)
-
-            val srv = s.track(ServerSocket().apply { reuseAddress = true; bind(InetSocketAddress(Wire.TRANSFER_PORT), 4) })
-            server = srv
+            val m = meta
             val key = ByteArray(32).also { rng.nextBytes(it) }
 
-            set(Phase.CONNECTING_BT, true, meta.name, meta.size, "Connecting to ${device.name ?: "laptop"} over Bluetooth…")
-            val ctl = s.track(bt.connect(device))
+            // Reach the laptop over Bluetooth first, so we never start a hotspot for a laptop that isn't there.
+            set(Phase.CONNECTING_BT, true, m.name, m.size, "Connecting to ${device.name ?: "laptop"} over Bluetooth…")
+            var ctl = obtainChannel(device)
             chan = ctl
+            var inb = ctl.session(s.id)
+            inbox = inb
+            s.check()
 
-            val ip = Net.preferredEndpointIp(ctx, prefs.reuseWifi.value)
-            ctl.send(ControlMsg.SendOffer(s.id, meta.name, meta.size, sha, Endpoint(ip, Wire.TRANSFER_PORT), key))
-            set(Phase.WAITING_ACCEPT, true, meta.name, meta.size, "Waiting for the laptop to accept…")
-            when (val r = awaitReply(ctl, s.id, ACCEPT_TIMEOUT_MS)) {
+            // Network plan. A running hotspot is always reused. Otherwise, if allowed and we are on Wi-Fi, we first offer
+            // the shared network (no credentials); the laptop answers `hotspot-required` if it is not on it. With no
+            // Wi-Fi to share, start the hotspot now.
+            val running = Net.hotspotAddress(ctx)?.hostAddress
+            val wifiIp = if (prefs.reuseWifi.value) Net.wifiClientAddress(ctx)?.hostAddress else null
+            var access: HotspotManager.Access? = null
+            var hint: String? = running ?: wifiIp
+            if (running != null) {
+                // Hand over its credentials if we can read them; otherwise rely on the laptop already being on it.
+                try { val l = hotspot.ensureActive(); lease = l; access = l.access } catch (_: UserError) {}
+            } else if (wifiIp == null) {
+                set(Phase.STARTING_HOTSPOT, true, m.name, m.size, "Starting hotspot…")
+                val l = hotspot.ensureActive()
+                lease = l; access = l.access; hint = l.access.ip
+            }
+            s.check()
+
+            var req = receiveRequest(s.id, m, sha, key, lease?.startedByUs == true, access, hint)
+            try {
+                ctl.send(req)
+            } catch (_: IOException) {
+                // The cached channel was stale: open a fresh one and retry once.
+                inb.close(); ctl.close()
+                ctl = obtainChannel(device)
+                chan = ctl
+                inb = ctl.session(s.id)
+                inbox = inb
+                ctl.send(req)
+            }
+
+            set(Phase.WAITING_ACCEPT, true, m.name, m.size, "Waiting for the laptop to accept…")
+            var reply = awaitReply(inb, ACCEPT_TIMEOUT_MS)
+            if (reply is ControlMsg.Reject && reply.reason == Wire.REJECT_HOTSPOT_REQUIRED && access == null) {
+                // The laptop isn't on our shared network: start (or reuse) the hotspot and resend with credentials.
+                set(Phase.STARTING_HOTSPOT, true, m.name, m.size, "Starting hotspot…")
+                val l = hotspot.ensureActive()
+                lease = l; access = l.access; hint = l.access.ip
+                s.check()
+                req = receiveRequest(s.id, m, sha, key, l.startedByUs, access, hint)
+                ctl.send(req)
+                reply = awaitReply(inb, ACCEPT_TIMEOUT_MS)
+            }
+            when (val r = reply) {
                 is ControlMsg.Accept -> {}
                 is ControlMsg.Reject -> throw UserError("The laptop declined: ${r.reason}")
                 else -> throw UserError("The laptop cancelled the transfer.")
             }
 
-            var conn: SecureConn? = null
-            if (ip != null) {
-                set(Phase.WAITING_LINUX, true, meta.name, meta.size, "Using the existing network…")
-                conn = acceptConnection(srv, DIRECT_WAIT_MS, key, false, s)
-            }
-            if (conn == null) {
-                set(Phase.STARTING_HOTSPOT, true, meta.name, meta.size, "Starting hotspot…")
-                lease = hotspot.ensureActive()
-                ctl.send(ControlMsg.HotspotInfo(s.id, lease.access.ssid, lease.access.password, Endpoint(lease.access.ip, Wire.TRANSFER_PORT)))
-                set(Phase.WAITING_LINUX, true, meta.name, meta.size, "Waiting for the laptop to join the hotspot…")
-                conn = acceptConnection(srv, JOIN_WAIT_MS, key, false, s)
-                    ?: throw UserError("The laptop did not join the hotspot in time.")
-            }
-            val tcp: SecureConn = s.track(conn!!)
-            // The key is only valid for the TCP session it was announced for; the listener is no longer needed.
-            runCatching { srv.close() }
+            // awaitReady itself watches for Reject/Cancel/failed Done while we wait for the laptop.
+            set(Phase.WAITING_LINUX, true, m.name, m.size, "Waiting for the laptop to get ready…")
+            val ready = awaitReady(inb, s)
 
-            val done = CompletableDeferred<ControlMsg.Done>()
-            val watcher = scope.launch { watchControl(ctl, s, done) }
+            // From here a Cancel or failure reported by the laptop aborts our connect and I/O.
+            val laptopDone = CompletableDeferred<ControlMsg.Done>()
+            val watcher = scope.launch { watchControl(inb, s, laptopDone) }
             try {
-                set(Phase.TRANSFERRING, true, meta.name, meta.size, "Sending…")
+                set(Phase.WAITING_LINUX, true, m.name, m.size, "Connecting to the laptop…")
+                val conn = connectWithRetry(ready.endpoint.ip, ready.endpoint.port, key, s, CONNECT_RETRY_MS)
+                    ?: throw UserError("Could not connect to the laptop at ${ready.endpoint.ip}:${ready.endpoint.port}.")
+                val tcp = s.track(conn)
+
+                set(Phase.TRANSFERRING, true, m.name, m.size, "Sending…")
                 withContext(Dispatchers.IO) {
-                    Streaming.upload(tcp, openStream(file, uri, s), check) { b -> progress(b, meta.size, speed, "Sending…", Phase.TRANSFERRING) }
+                    Streaming.upload(tcp, openStream(file, uri, s), check) { b -> progress(b, m.size, speed, "Sending…", Phase.TRANSFERRING) }
                 }
+                // The ack already proves the laptop hashed what we sent; its own Done can still report a late failure.
+                val fd = withTimeoutOrNull(FINAL_DONE_MS) { laptopDone.await() }
+                if (fd != null && !fd.ok) throw UserError("The laptop reported: ${fd.message}")
             } finally { watcher.cancel() }
 
-            val finalDone = withTimeoutOrNull(8_000) { done.await() }
-            if (finalDone != null && !finalDone.ok) throw UserError("The laptop reported: ${finalDone.message}")
             runCatching { ctl.send(ControlMsg.Done(s.id, true, "ok")) }
-            finish(true, true, meta, "Sent to ${device.name ?: "laptop"}", null)
+            finish(true, true, m, "Sent to ${device.name ?: "laptop"}", null)
         } catch (e: Throwable) {
             handleFailure(e, s, chan, true, meta)
         } finally {
             withContext(NonCancellable) {
                 s.abortIo(); runCatching { pfd?.close() }
+                inbox?.close()
                 hotspot.release(lease)
-                chan?.close()
                 release(wake)
             }
             endSession(s)
         }
     }
+
+    private fun receiveRequest(
+        sid: String, m: Meta, sha: String, key: ByteArray, startedHotspot: Boolean,
+        access: HotspotManager.Access?, hintIp: String?,
+    ) = ControlMsg.ReceiveRequest(
+        sid, m.name, m.size, sha, key, startedHotspot,
+        access?.ssid, access?.password, hintIp?.let { Endpoint(it, Wire.TRANSFER_PORT) },
+    )
 
     // ------------------------------------------------------------------ Linux -> Android
 
@@ -217,10 +292,10 @@ class TransferEngine(
         busy.value = true
         val s = Session(offer.sessionId)
         session = s
-        job = kotlinx.coroutines.currentCoroutineContext()[Job]
+        job = null // cancel() works cooperatively here, so the channel's serve loop keeps running
+        val inbox = chan.session(offer.sessionId)
         val from = chan.remote.name ?: "laptop"
         var meta = Meta(offer.filename, offer.size)
-        var server: ServerSocket? = null
         var lease: HotspotManager.Lease? = null
         var target: IncomingFile? = null
         val wake = acquireWake()
@@ -252,32 +327,37 @@ class TransferEngine(
             }
             chan.send(ControlMsg.Accept(offer.sessionId))
 
-            val check = { if (s.cancelled) throw CancellationException("cancelled") }
             val key = offer.key
-            var conn: SecureConn? = null
-            val theirIp = offer.endpoint.ip
-            if (theirIp != null && Net.isOnLocalSubnet(theirIp)) {
-                set(Phase.WAITING_LINUX, false, safe, offer.size, "Connecting to the laptop…")
-                conn = connectTo(theirIp, offer.endpoint.port, key, s)
-            }
-            if (conn == null) {
-                val srv = s.track(ServerSocket().apply { reuseAddress = true; bind(InetSocketAddress(Wire.TRANSFER_PORT), 4) })
-                server = srv
-                set(Phase.STARTING_HOTSPOT, false, safe, offer.size, "Starting hotspot…")
-                lease = hotspot.ensureActive()
-                chan.send(ControlMsg.HotspotInfo(offer.sessionId, lease.access.ssid, lease.access.password, Endpoint(lease.access.ip, Wire.TRANSFER_PORT)))
-                set(Phase.WAITING_LINUX, false, safe, offer.size, "Waiting for the laptop to join the hotspot…")
-                conn = acceptConnection(srv, JOIN_WAIT_MS, key, true, s) ?: throw UserError("The laptop did not join the hotspot in time.")
-                runCatching { srv.close() }
-            }
-            val tcp: SecureConn = s.track(conn!!)
-
-            val watcherDone = CompletableDeferred<ControlMsg.Done>()
-            val watcher = scope.launch { watchControl(chan, s, watcherDone) }
+            // We are always the TCP server in this direction: the laptop dials us, on the shared network or our hotspot.
+            val srv = s.track(ServerSocket().apply { reuseAddress = true; bind(InetSocketAddress(Wire.TRANSFER_PORT), 4) })
+            val watcher = scope.launch { watchControl(inbox, s, null) }
             try {
+                var conn: SecureConn? = null
+
+                // Shared network? Only if the laptop's hint lies on a subnet we are attached to (and, for plain Wi-Fi, the user allows it).
+                val hs = Net.hotspotAddress(ctx)?.hostAddress
+                val mine = offer.endpoint?.ip?.let { Net.localAddressOnSubnetOf(it) }
+                if (mine != null && (mine == hs || prefs.reuseWifi.value)) {
+                    set(Phase.WAITING_LINUX, false, safe, offer.size, "Waiting for the laptop on the shared network…")
+                    chan.send(ControlMsg.HotspotInfo(offer.sessionId, false, null, null, Endpoint(mine, Wire.TRANSFER_PORT)))
+                    conn = acceptConnection(srv, DIRECT_WAIT_MS, key, s)
+                }
+                if (conn == null) {
+                    set(Phase.STARTING_HOTSPOT, false, safe, offer.size, "Starting hotspot…")
+                    val l = hotspot.ensureActive()
+                    lease = l
+                    s.check()
+                    chan.send(ControlMsg.HotspotInfo(offer.sessionId, l.startedByUs, l.access.ssid, l.access.password, Endpoint(l.access.ip, Wire.TRANSFER_PORT)))
+                    set(Phase.WAITING_LINUX, false, safe, offer.size, "Waiting for the laptop to join the hotspot…")
+                    conn = acceptConnection(srv, JOIN_WAIT_MS, key, s) ?: throw UserError("The laptop did not join the hotspot in time.")
+                }
+                runCatching { srv.close() }
+                val tcp = s.track(checkNotNull(conn))
+
                 target = withContext(Dispatchers.IO) { Storage.create(ctx, prefs.saveTree.value, safe) }
                 set(Phase.TRANSFERRING, false, safe, offer.size, "Receiving…")
-                val t = target!!
+                val t = checkNotNull(target)
+                val check = { s.check() }
                 withContext(Dispatchers.IO) {
                     Streaming.download(tcp, t.out, offer.size, offer.sha256, check) { b -> progress(b, offer.size, speed, "Receiving…", Phase.TRANSFERRING) }
                     t.commit()
@@ -292,6 +372,7 @@ class TransferEngine(
         } finally {
             withContext(NonCancellable) {
                 s.abortIo()
+                inbox.close()
                 hotspot.release(lease)
                 release(wake)
             }
@@ -326,26 +407,47 @@ class TransferEngine(
         }
     }
 
-    private suspend fun awaitReply(chan: ControlChannel, id: String, timeoutMs: Long): ControlMsg {
+    /** Waits for Accept / Reject / Cancel on this session's inbox. */
+    private suspend fun awaitReply(inbox: ControlChannel.Inbox, timeoutMs: Long): ControlMsg {
         val end = System.currentTimeMillis() + timeoutMs
         while (true) {
             val left = end - System.currentTimeMillis()
             if (left <= 0) throw UserError("The laptop did not answer in time.")
-            val m = chan.recv(left)
-            if (m.sessionId != id) continue
+            val m = inbox.recv(left)
             if (m is ControlMsg.Accept || m is ControlMsg.Reject || m is ControlMsg.Cancel) return m
         }
     }
 
-    /** Watches the control link during the TCP transfer for Cancel / Done from the laptop. */
-    private suspend fun watchControl(chan: ControlChannel, s: Session, done: CompletableDeferred<ControlMsg.Done>) {
+    /** Waits for the laptop's `ReceiveReady` (it may first have to join our hotspot). */
+    private suspend fun awaitReady(inbox: ControlChannel.Inbox, s: Session): ControlMsg.ReceiveReady {
+        val end = System.currentTimeMillis() + READY_TIMEOUT_MS
+        while (true) {
+            s.check()
+            val left = end - System.currentTimeMillis()
+            if (left <= 0) throw UserError("The laptop did not get ready in time.")
+            when (val m = inbox.recv(left)) {
+                is ControlMsg.ReceiveReady -> return m
+                is ControlMsg.Reject -> throw UserError("The laptop declined: ${m.reason}")
+                is ControlMsg.Cancel -> throw UserError("The laptop cancelled the transfer.")
+                is ControlMsg.Done -> if (!m.ok) throw UserError("The laptop reported: ${m.message}")
+                else -> {}
+            }
+        }
+    }
+
+    /**
+     * Watches this session's control messages during the wait/transfer: a `Cancel` from the laptop cancels, a failed
+     * `Done` records the laptop's reason and aborts our I/O, a good `Done` is handed to [done] if someone awaits it.
+     */
+    private suspend fun watchControl(inbox: ControlChannel.Inbox, s: Session, done: CompletableDeferred<ControlMsg.Done>?) {
         try {
             while (true) {
-                val m = chan.recv()
-                if (m.sessionId != s.id) continue
-                when (m) {
+                when (val m = inbox.recv()) {
                     is ControlMsg.Cancel -> { s.cancelled = true; s.abortIo() }
-                    is ControlMsg.Done -> done.complete(m)
+                    is ControlMsg.Done -> {
+                        done?.complete(m)
+                        if (!m.ok) { s.remoteFailure = m.message; s.abortIo() }
+                    }
                     else -> {}
                 }
             }
@@ -355,36 +457,33 @@ class TransferEngine(
     }
 
     /**
-     * Waits for the laptop to connect. With [authenticate] (we are the receiver) the first frame must decrypt, so stray
-     * connections are dropped; otherwise (we are the sender) the first connection wins and is protected by the key
-     * because everything we send is encrypted and the final ack must match.
+     * Waits for the laptop to connect (we are the receiver). The first frame must authenticate with the session key, so
+     * stray connections and port probes are dropped and the accept loop continues.
      */
-    private suspend fun acceptConnection(server: ServerSocket, timeoutMs: Long, key: ByteArray, authenticate: Boolean, s: Session): SecureConn? {
+    private suspend fun acceptConnection(server: ServerSocket, timeoutMs: Long, key: ByteArray, s: Session): SecureConn? {
         val end = System.currentTimeMillis() + timeoutMs
         return ioCancellable(onCancel = { server.close() }) {
             var result: SecureConn? = null
             while (result == null) {
-                if (s.cancelled) throw CancellationException("cancelled")
+                s.check()
                 val left = end - System.currentTimeMillis()
                 if (left <= 0) break
                 server.soTimeout = minOf(left, 1000L).toInt()
                 val sock = try { server.accept() } catch (_: SocketTimeoutException) { continue }
                 sock.tcpNoDelay = true
-                sock.soTimeout = 30_000
+                sock.soTimeout = 10_000 // a real peer sends its first frame immediately
                 val c = SecureConn(sock, key)
-                if (!authenticate) {
+                try {
+                    c.first = c.uploaderReader.read()
+                    sock.soTimeout = 30_000
                     result = c
-                } else {
-                    try {
-                        c.first = c.uploaderReader.read()
-                        result = c
-                    } catch (_: IOException) { c.close() }
-                }
+                } catch (_: IOException) { c.close() }
             }
             result
         }
     }
 
+    /** One bounded connection attempt to the laptop (we are the TCP client when we upload). */
     private suspend fun connectTo(ip: String, port: Int, key: ByteArray, s: Session): SecureConn? {
         val sock = Socket()
         s.track(sock)
@@ -396,6 +495,17 @@ class TransferEngine(
                 SecureConn(sock, key)
             }
         } catch (e: IOException) { runCatching { sock.close() }; null }
+    }
+
+    /** Retries [connectTo] for up to [totalMs]: right after the laptop joins our network its address can lag a moment. */
+    private suspend fun connectWithRetry(ip: String, port: Int, key: ByteArray, s: Session, totalMs: Long): SecureConn? {
+        val end = System.currentTimeMillis() + totalMs
+        while (true) {
+            s.check()
+            connectTo(ip, port, key, s)?.let { return it }
+            if (System.currentTimeMillis() >= end) return null
+            delay(500)
+        }
     }
 
     private class Speed { var t0 = System.nanoTime(); var b0 = 0L; var bps = 0L; var lastUi = 0L }
@@ -420,14 +530,19 @@ class TransferEngine(
     }
 
     private suspend fun handleFailure(e: Throwable, s: Session, chan: ControlChannel?, sending: Boolean, meta: Meta) {
-        val userCancelled = s.cancelled || e is CancellationException
+        val remote = s.remoteFailure
+        val userCancelled = s.cancelled || (e is CancellationException && remote == null)
         if (userCancelled) {
             withContext(NonCancellable) { runCatching { chan?.send(ControlMsg.Cancel(s.id)) } }
             ui.value = TransferUi(Phase.CANCELLED, sending, meta.name, meta.size, 0, 0, "Cancelled")
             prefs.addHistory(HistoryItem(System.currentTimeMillis(), sending, meta.name, meta.size, false, "Cancelled"))
             return
         }
-        val msg = if (e is UserError) e.message ?: "Failed" else e.message ?: e.javaClass.simpleName
+        val msg = when {
+            remote != null -> "The laptop reported: $remote"
+            e is UserError -> e.message ?: "Failed"
+            else -> e.message ?: e.javaClass.simpleName
+        }
         withContext(NonCancellable) { runCatching { chan?.send(ControlMsg.Done(s.id, false, msg)) } }
         ui.value = TransferUi(Phase.FAILED, sending, meta.name, meta.size, 0, 0, msg)
         prefs.addHistory(HistoryItem(System.currentTimeMillis(), sending, meta.name, meta.size, false, msg))
