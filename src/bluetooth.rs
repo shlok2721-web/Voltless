@@ -140,10 +140,7 @@ async fn is_plausible_phone(device: &Device) -> bool {
             matches!(major, cod_major::PHONE | cod_major::COMPUTER)
                 && !matches!(
                     major,
-                    cod_major::AUDIO_VIDEO
-                        | cod_major::PERIPHERAL
-                        | cod_major::WEARABLE
-                        | cod_major::TOY
+                    cod_major::AUDIO_VIDEO | cod_major::PERIPHERAL | cod_major::WEARABLE | cod_major::TOY
                 )
         }
         // No class reported at all: BlueZ hasn't resolved it yet. Rather
@@ -341,6 +338,32 @@ impl BtControl {
             .map_err(|_| anyhow!("timed out waiting for the phone's RFCOMM connection"))?
             .ok_or_else(|| anyhow!("profile handle closed before connection arrived"))?;
         req.accept().context("failed to accept RFCOMM connection")
+    }
+
+    /// Makes sure the ACL link to `addr` is up (a plain `Device.Connect`).
+    pub async fn ensure_acl(&self, addr: Address) -> Result<()> {
+        self.ensure_powered().await?;
+        let device = self.device(addr)?;
+        if !device.is_connected().await.unwrap_or(false) {
+            tokio::time::timeout(Duration::from_secs(15), device.connect())
+                .await
+                .map_err(|_| anyhow!("timed out connecting to {addr}"))?
+                .with_context(|| format!("failed to establish a Bluetooth link to {addr}"))?;
+        }
+        Ok(())
+    }
+
+    /// Opens a raw RFCOMM socket straight to `addr` on `channel`, exactly
+    /// like `rfcomm connect`. This needs no SDP record cached by BlueZ and
+    /// no `connect_profile`, which is what fails ("failed to connect control
+    /// profile") when BlueZ hasn't seen the phone's service record. The
+    /// caller must verify what answered with the Hello handshake.
+    pub async fn connect_direct(&self, addr: Address, channel: u8) -> Result<RfcommStream> {
+        let sa = bluer::rfcomm::SocketAddr::new(addr, channel);
+        tokio::time::timeout(Duration::from_secs(4), RfcommStream::connect(sa))
+            .await
+            .map_err(|_| anyhow!("RFCOMM channel {channel} timed out"))?
+            .with_context(|| format!("RFCOMM channel {channel} refused"))
     }
 
     /// Block until any paired device connects to our control profile.
