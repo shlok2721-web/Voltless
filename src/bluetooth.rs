@@ -140,10 +140,7 @@ async fn is_plausible_phone(device: &Device) -> bool {
             matches!(major, cod_major::PHONE | cod_major::COMPUTER)
                 && !matches!(
                     major,
-                    cod_major::AUDIO_VIDEO
-                        | cod_major::PERIPHERAL
-                        | cod_major::WEARABLE
-                        | cod_major::TOY
+                    cod_major::AUDIO_VIDEO | cod_major::PERIPHERAL | cod_major::WEARABLE | cod_major::TOY
                 )
         }
         // No class reported at all: BlueZ hasn't resolved it yet. Rather
@@ -217,9 +214,7 @@ impl BtControl {
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
-        Err(anyhow!(
-            "Bluetooth adapter did not report powered-on in time"
-        ))
+        Err(anyhow!("Bluetooth adapter did not report powered-on in time"))
     }
 
     /// Lists bonded/paired devices, for the one-time "which phone is this"
@@ -340,13 +335,10 @@ impl BtControl {
                 .map_err(|_| anyhow!("timed out connecting to {addr}"))?
                 .with_context(|| format!("failed to establish a Bluetooth link to {addr}"))?;
         }
-        tokio::time::timeout(
-            Duration::from_secs(12),
-            device.connect_profile(&CONTROL_UUID),
-        )
-        .await
-        .map_err(|_| anyhow!("failed to connect control profile (timed out)"))?
-        .context("failed to connect control profile")?;
+        tokio::time::timeout(Duration::from_secs(12), device.connect_profile(&CONTROL_UUID))
+            .await
+            .map_err(|_| anyhow!("failed to connect control profile (timed out)"))?
+            .context("failed to connect control profile")?;
 
         // `connect_profile` returning does not guarantee BlueZ hands us the
         // socket; never wait on it forever.
@@ -406,10 +398,7 @@ impl BtControl {
                 .map_err(|_| anyhow!("SDP reply timed out"))??;
             buf.truncate(n);
             if n < 7 || buf[0] != 0x07 {
-                return Err(anyhow!(
-                    "unexpected SDP reply (pdu 0x{:02x}, {n} bytes)",
-                    buf.first().copied().unwrap_or(0)
-                ));
+                return Err(anyhow!("unexpected SDP reply (pdu 0x{:02x}, {n} bytes)", buf.first().copied().unwrap_or(0)));
             }
             let list_len = u16::from_be_bytes([buf[5], buf[6]]) as usize;
             let end = (7 + list_len).min(buf.len());
@@ -424,12 +413,7 @@ impl BtControl {
         // Within the record: UUID16 0x0003 (RFCOMM) followed by uint8 channel.
         let mut channels = Vec::new();
         for w in data.windows(5) {
-            if w[0] == 0x19
-                && w[1] == 0x00
-                && w[2] == 0x03
-                && w[3] == 0x08
-                && !channels.contains(&w[4])
-            {
+            if w[0] == 0x19 && w[1] == 0x00 && w[2] == 0x03 && w[3] == 0x08 && !channels.contains(&w[4]) {
                 channels.push(w[4]);
             }
         }

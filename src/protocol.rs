@@ -140,6 +140,11 @@ pub enum ControlMsg {
         endpoint: Endpoint,
     },
 
+    /// Android -> Linux, sent the instant the phone starts switching its
+    /// hotspot on (before it is up). The laptop starts scanning for the
+    /// hotspot immediately instead of waiting for `HotspotInfo`.
+    HotspotStarting { session_id: String },
+
     /// Android -> Linux: "I want to push a file to you." Carries file
     /// metadata and the AEAD key up front (Android is the uploader in this
     /// direction), plus hotspot join info. `endpoint` is an optional hint:
@@ -188,6 +193,7 @@ impl ControlMsg {
             | ControlMsg::SendOffer { session_id, .. }
             | ControlMsg::Accept { session_id }
             | ControlMsg::Reject { session_id, .. }
+            | ControlMsg::HotspotStarting { session_id }
             | ControlMsg::HotspotInfo { session_id, .. }
             | ControlMsg::ReceiveRequest { session_id, .. }
             | ControlMsg::ReceiveReady { session_id, .. }

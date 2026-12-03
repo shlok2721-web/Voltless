@@ -71,10 +71,7 @@ pub async fn radio_enabled() -> Result<bool> {
 pub async fn enable_radio() -> Result<()> {
     // A soft rfkill block makes `nmcli radio wifi on` appear to succeed while
     // the radio stays down, so clear it first (harmless if rfkill is absent).
-    let _ = Command::new("rfkill")
-        .args(["unblock", "wifi"])
-        .status()
-        .await;
+    let _ = Command::new("rfkill").args(["unblock", "wifi"]).status().await;
     let status = Command::new("nmcli")
         .args(["radio", "wifi", "on"])
         .status()
@@ -283,21 +280,112 @@ pub async fn connect_to_hotspot(ssid: &str, password: Option<&str>) -> Result<bo
     // assume it did, so a lookup failure never causes us to delete
     // something the user created.
     let existed_before = connection_profile_exists(ssid).await.unwrap_or(true);
-    let mut cmd = Command::new("nmcli");
-    cmd.args(["device", "wifi", "connect", ssid]);
-    if let Some(password) = password.filter(|p| !p.is_empty()) {
-        cmd.args(["password", password]);
+    let password = password.filter(|p| !p.is_empty());
+    // Scans run in the background from the very first moment, so the phone's
+    // SSID shows up as early as the radio can see it.
+    let _scan = ScanBurst::start();
+    let iface = wifi_iface().await;
+    let mut created = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
+    let mut last_err = String::from("no attempt made");
+    loop {
+        if let Ok(st) = current_status().await {
+            if st.ssid.as_deref() == Some(ssid) && st.ip.is_some() {
+                return Ok(created);
+            }
+        }
+
+        // 1. Explicit, SSID-addressed join: a profile for exactly this SSID,
+        //    marked hidden so NetworkManager probes for the SSID directly
+        //    instead of waiting for it to appear in a scan result.
+        if !existed_before && !created {
+            let mut add = Command::new("nmcli");
+            add.args(["connection", "add", "type", "wifi", "con-name", ssid, "ssid", ssid, "802-11-wireless.hidden", "yes"]);
+            if let Some(iface) = &iface {
+                add.args(["ifname", iface]);
+            }
+            if let Some(pw) = password {
+                add.args(["wifi-sec.key-mgmt", "wpa-psk", "wifi-sec.psk", pw]);
+            }
+            match add.output().await {
+                Ok(out) if out.status.success() => created = true,
+                Ok(out) => last_err = String::from_utf8_lossy(&out.stderr).trim().to_string(),
+                Err(e) => return Err(anyhow!("failed to invoke nmcli: {e}")),
+            }
+        }
+        if created || existed_before {
+            let mut up = Command::new("nmcli");
+            up.args(["--wait", "12", "connection", "up", "id", ssid]);
+            if let Some(iface) = &iface {
+                up.args(["ifname", iface]);
+            }
+            up.kill_on_drop(true);
+            match up.output().await {
+                Ok(out) if out.status.success() => return Ok(created),
+                Ok(out) => last_err = String::from_utf8_lossy(&out.stderr).trim().to_string(),
+                Err(e) => return Err(anyhow!("failed to invoke nmcli: {e}")),
+            }
+        }
+
+        // 2. Scan-based join (works for WPA3/other security the explicit
+        //    profile above doesn't describe).
+        let mut cmd = Command::new("nmcli");
+        cmd.args(["--wait", "10", "device", "wifi", "connect", ssid]);
+        if let Some(pw) = password {
+            cmd.args(["password", pw]);
+        }
+        if let Some(iface) = &iface {
+            cmd.args(["ifname", iface]);
+        }
+        cmd.kill_on_drop(true);
+        match cmd.output().await {
+            Ok(out) if out.status.success() => return Ok(created || !existed_before),
+            Ok(out) => last_err = String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            Err(e) => return Err(anyhow!("failed to invoke nmcli: {e}")),
+        }
+
+        if tokio::time::Instant::now() >= deadline {
+            if created {
+                let _ = disconnect_hotspot(ssid).await;
+            }
+            return Err(anyhow!("nmcli could not join hotspot '{ssid}' ({last_err})"));
+        }
+        tokio::time::sleep(Duration::from_millis(800)).await;
     }
-    // If the caller gives up (cancel / timeout) the join must not keep going
-    // in the background and surprise us after we have "restored" the network.
-    cmd.kill_on_drop(true);
-    let status = cmd.status().await.context("failed to invoke nmcli")?;
-    if !status.success() {
-        return Err(anyhow!(
-            "nmcli failed to join hotspot '{ssid}' (wrong password, out of range, or timed out)"
-        ));
+}
+
+/// First Wi-Fi device NetworkManager knows about, connected or not.
+async fn wifi_iface() -> Option<String> {
+    let out = Command::new("nmcli")
+        .args(["-t", "-f", "DEVICE,TYPE", "device"])
+        .output()
+        .await
+        .ok()?;
+    String::from_utf8_lossy(&out.stdout).lines().find_map(|l| {
+        let f = split_terse(l);
+        (f.len() >= 2 && f[1] == "wifi").then(|| f[0].clone())
+    })
+}
+
+/// Repeated `nmcli device wifi rescan` in the background, started the instant
+/// the phone says it is switching its hotspot on. Stops when dropped.
+pub struct ScanBurst(tokio::task::JoinHandle<()>);
+
+impl ScanBurst {
+    pub fn start() -> Self {
+        Self(tokio::spawn(async {
+            for _ in 0..50 {
+                let _ = Command::new("nmcli").args(["device", "wifi", "rescan"]).status().await;
+                tokio::time::sleep(Duration::from_millis(1200)).await;
+            }
+        }))
     }
-    Ok(!existed_before)
+}
+
+impl Drop for ScanBurst {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// Polls [`current_status`] until it reports an IPv4 address or `timeout`
