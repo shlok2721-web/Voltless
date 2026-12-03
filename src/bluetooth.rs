@@ -100,10 +100,7 @@ async fn is_plausible_phone(device: &Device) -> bool {
             matches!(major, cod_major::PHONE | cod_major::COMPUTER)
                 && !matches!(
                     major,
-                    cod_major::AUDIO_VIDEO
-                        | cod_major::PERIPHERAL
-                        | cod_major::WEARABLE
-                        | cod_major::TOY
+                    cod_major::AUDIO_VIDEO | cod_major::PERIPHERAL | cod_major::WEARABLE | cod_major::TOY
                 )
         }
         // No class reported at all: BlueZ hasn't resolved it yet. Rather

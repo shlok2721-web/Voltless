@@ -54,6 +54,28 @@ const STYLE_CSS: &str = "
 }
 ";
 
+/// The app icon (same artwork as the Android launcher icon), compiled into
+/// the binary so it is always available regardless of install location.
+const ICON_PNG: &[u8] = include_bytes!("../assets/voltless.png");
+const ICON_NAME: &str = "voltless";
+
+/// Writes the embedded icon to a private temp dir, registers that dir as an
+/// icon search path and makes it the default icon for every window.
+fn install_icon() {
+    let dir = std::env::temp_dir().join(format!("voltless-icons-{}", std::process::id()));
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let file = dir.join(format!("{ICON_NAME}.png"));
+    if std::fs::write(&file, ICON_PNG).is_err() {
+        return;
+    }
+    if let Some(display) = gdk::Display::default() {
+        gtk::IconTheme::for_display(&display).add_search_path(&dir);
+    }
+    gtk::Window::set_default_icon_name(ICON_NAME);
+}
+
 fn main() -> glib::ExitCode {
     let app = Application::builder()
         .application_id("dev.local.airdrop-lan")
@@ -61,6 +83,7 @@ fn main() -> glib::ExitCode {
 
     app.connect_activate(|app| {
         load_css();
+        install_icon();
         build_ui(app);
     });
     app.run()

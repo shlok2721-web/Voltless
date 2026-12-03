@@ -13,7 +13,9 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{
+    AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
+};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
@@ -111,9 +113,7 @@ pub async fn run_controller(
     let wifi_listener = match WifiListener::bind().await {
         Ok(l) => Some(l),
         Err(e) => {
-            let _ = ui_tx.send(UiEvent::Status(format!(
-                "Wi-Fi control listener unavailable: {e}"
-            )));
+            let _ = ui_tx.send(UiEvent::Status(format!("Wi-Fi control listener unavailable: {e}")));
             None
         }
     };
@@ -458,19 +458,9 @@ async fn ensure_link_any(
     let _ = ui_tx.send(UiEvent::Status("Looking for your phone on Wi-Fi...".into()));
     let wifi_note = match try_wifi(me, *device_id).await {
         Ok(Some((ch, peer, endpoint))) => {
-            record_peer(
-                &peer,
-                "wifi",
-                Some(&endpoint.to_string()),
-                device_id,
-                device_addr,
-            )
-            .await;
+            record_peer(&peer, "wifi", Some(&endpoint.to_string()), device_id, device_addr).await;
             *link = Some(ch);
-            let _ = ui_tx.send(UiEvent::DeviceStatus(format!(
-                "Connected over Wi-Fi: {}",
-                peer.name
-            )));
+            let _ = ui_tx.send(UiEvent::DeviceStatus(format!("Connected over Wi-Fi: {}", peer.name)));
             return Ok(());
         }
         Ok(None) => "phone not found on Wi-Fi".to_string(),
@@ -487,9 +477,7 @@ async fn ensure_link_any(
             .and_then(|s| s.parse::<Address>().ok())
             .ok_or_else(|| anyhow!("{wifi_note}, and no Bluetooth device is registered"))?,
     };
-    let _ = ui_tx.send(UiEvent::Status(format!(
-        "{wifi_note}; connecting over Bluetooth..."
-    )));
+    let _ = ui_tx.send(UiEvent::Status(format!("{wifi_note}; connecting over Bluetooth...")));
     let stream = bt.connect(addr).await?;
     let mut ch = ControlChannel::from_bluetooth(stream);
     let peer = client_handshake(&mut ch, me, *device_id).await?;
@@ -498,9 +486,7 @@ async fn ensure_link_any(
         *device_addr = Some(addr);
     }
     *link = Some(ch);
-    let _ = ui_tx.send(UiEvent::DeviceStatus(format!(
-        "Connected over Bluetooth: {addr}"
-    )));
+    let _ = ui_tx.send(UiEvent::DeviceStatus(format!("Connected over Bluetooth: {addr}")));
     Ok(())
 }
 
@@ -531,10 +517,7 @@ async fn try_wifi(
         None => {
             let peers = discovery::discover(WIFI_DISCOVERY_TIMEOUT).await?;
             let mine = me.device_id;
-            let mut others: Vec<_> = peers
-                .into_iter()
-                .filter(|p| p.device_id != Some(mine))
-                .collect();
+            let mut others: Vec<_> = peers.into_iter().filter(|p| p.device_id != Some(mine)).collect();
             if others.len() == 1 {
                 let peer = others.remove(0);
                 dial_peer(&peer, me, None).await.map(Some)
@@ -605,11 +588,7 @@ async fn record_peer(
     );
     // A device first learned over Wi-Fi may tell us its Bluetooth address.
     if device_addr.is_none() {
-        if let Some(addr) = peer
-            .bt_address
-            .as_deref()
-            .and_then(|s| s.parse::<Address>().ok())
-        {
+        if let Some(addr) = peer.bt_address.as_deref().and_then(|s| s.parse::<Address>().ok()) {
             *device_addr = Some(addr);
             let _ = keyring::save_device(&addr.to_string(), &peer.name).await;
         }
@@ -769,9 +748,7 @@ async fn client_handshake(
         return Err(anyhow!("expected HelloAck, got {reply:?}"));
     };
     if !accepted {
-        return Err(anyhow!(
-            "the peer refused the connection (unrecognized device)"
-        ));
+        return Err(anyhow!("the peer refused the connection (unrecognized device)"));
     }
     let peer_id = Uuid::parse_str(&device_id).context("peer sent a malformed device id")?;
     if let Some(expected) = expected {
