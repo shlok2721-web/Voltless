@@ -16,6 +16,7 @@ import com.voltless.companion.protocol.Wire
 import com.voltless.companion.transfer.SecureConn
 import com.voltless.companion.transfer.Streaming
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -181,6 +182,8 @@ class TransferEngine(
         var chan: ControlChannel? = null
         var inbox: ControlChannel.Inbox? = null
         var lease: HotspotManager.Lease? = null
+        var hashJob: kotlinx.coroutines.Deferred<Pair<String, Long>>? = null
+        var hotspotJob: kotlinx.coroutines.Deferred<HotspotManager.Lease>? = null
         var pfd: ParcelFileDescriptor? = null
         val wake = acquireWake()
         val speed = Speed()
@@ -190,38 +193,50 @@ class TransferEngine(
             val file: ParcelFileDescriptor = withContext(Dispatchers.IO) { ctx.contentResolver.openFileDescriptor(uri, "r") } ?: throw UserError("Cannot open the selected file.")
             pfd = file
             val check = { s.check() }
-
-            set(Phase.PREPARING, true, meta.name, meta.size, "Calculating checksum…")
-            val (sha, realSize) = withContext(Dispatchers.IO) {
-                Streaming.hashStream(openStream(file, uri, s), check) { b -> progress(b, meta.size, speed, "Calculating checksum…", Phase.PREPARING) }
-            }
-            meta = meta.copy(size = realSize)
-            val m = meta
             val key = ByteArray(32).also { rng.nextBytes(it) }
 
-            // Reach the laptop over Bluetooth first, so we never start a hotspot for a laptop that isn't there.
-            set(Phase.CONNECTING_BT, true, m.name, m.size, "Connecting to ${prefs.deviceName.value ?: "laptop"}…")
+            // Everything slow starts at once instead of one after the other: the checksum, the (cheap) Bluetooth/Wi-Fi
+            // control link, and - whenever the laptop can only be reached through our hotspot - the hotspot itself.
+            // A phone that is not on Wi-Fi can only ever use its hotspot, so that one starts before anything else.
+            val startMeta = meta
+            hashJob = scope.async(Dispatchers.IO) {
+                Streaming.hashStream(openStream(file, uri, s), check) { b ->
+                    progress(b, startMeta.size, speed, ui.value.detail.ifEmpty { "Preparing…" }, ui.value.phase.takeIf { ui.value.active } ?: Phase.PREPARING)
+                }
+            }
+            val running = Net.hotspotAddress(ctx)?.hostAddress
+            val wifiIp = if (prefs.reuseWifi.value) Net.wifiClientAddress(ctx)?.hostAddress else null
+            fun startHotspot() { if (hotspotJob == null) hotspotJob = scope.async { hotspot.ensureActive() } }
+            if (running != null || wifiIp == null) startHotspot()
+
+            set(Phase.CONNECTING_BT, true, meta.name, meta.size, "Connecting to ${prefs.deviceName.value ?: "laptop"}…")
             var ctl = obtainChannel()
             chan = ctl
             var inb = ctl.session(s.id)
             inbox = inb
             s.check()
 
-            // Network plan. A running hotspot is always reused. Otherwise, if allowed and we are on Wi-Fi, we first offer
-            // the shared network (no credentials); the laptop answers `hotspot-required` if it is not on it. With no
-            // Wi-Fi to share, start the hotspot now.
-            val running = Net.hotspotAddress(ctx)?.hostAddress
-            val wifiIp = if (prefs.reuseWifi.value) Net.wifiClientAddress(ctx)?.hostAddress else null
+            // A control link that had to come over Bluetooth means the laptop is not on our Wi-Fi network (it would
+            // have been found there first), so the hotspot is needed: start it now rather than after a round trip.
+            if (ctl.remote.transport == "bluetooth") startHotspot()
+            if (hotspotJob != null) {
+                set(Phase.STARTING_HOTSPOT, true, meta.name, meta.size, "Starting hotspot…")
+                runCatching { ctl.send(ControlMsg.HotspotStarting(s.id)) } // laptop starts scanning right now
+            }
+
+            val (sha, realSize) = hashJob!!.await()
+            meta = meta.copy(size = realSize)
+            val m = meta
+
             var access: HotspotManager.Access? = null
             var hint: String? = running ?: wifiIp
-            if (running != null) {
-                // Hand over its credentials if we can read them; otherwise rely on the laptop already being on it.
-                try { val l = hotspot.ensureActive(); lease = l; access = l.access } catch (_: UserError) {}
-            } else if (wifiIp == null) {
-                set(Phase.STARTING_HOTSPOT, true, m.name, m.size, "Starting hotspot…")
-                runCatching { ctl.send(ControlMsg.HotspotStarting(s.id)) } // laptop starts scanning now
-                val l = hotspot.ensureActive()
-                lease = l; access = l.access; hint = l.access.ip
+            hotspotJob?.let { job ->
+                try {
+                    val l = job.await(); lease = l; access = l.access; hint = l.access.ip
+                } catch (e: UserError) {
+                    // A hotspot that was already running may just not expose its credentials: rely on the laptop being on it.
+                    if (running == null) throw e
+                }
             }
             s.check()
 
@@ -285,7 +300,11 @@ class TransferEngine(
             handleFailure(e, s, chan, true, meta)
         } finally {
             withContext(NonCancellable) {
-                s.abortIo(); runCatching { pfd?.close() }
+                s.abortIo()
+                hashJob?.cancel()
+                // A hotspot still being started when we bail out must finish before we can switch it off again.
+                if (lease == null) hotspotJob?.let { j -> runCatching { lease = j.await() } }
+                runCatching { pfd?.close() }
                 inbox?.close()
                 hotspot.release(lease)
                 release(wake)
@@ -318,6 +337,7 @@ class TransferEngine(
         var meta = Meta(offer.filename, offer.size)
         var lease: HotspotManager.Lease? = null
         var target: IncomingFile? = null
+        var preHotspot: kotlinx.coroutines.Deferred<HotspotManager.Lease>? = null
         val wake = acquireWake()
         val speed = Speed()
         try {
@@ -331,6 +351,11 @@ class TransferEngine(
             meta = Meta(safe, offer.size)
             set(Phase.WAITING_ACCEPT, false, safe, offer.size, "Waiting for your decision…")
 
+            val hs0 = Net.hotspotAddress(ctx)?.hostAddress
+            val mine0 = offer.endpoint?.ip?.let { Net.localAddressOnSubnetOf(it) }
+            val sharedOk = mine0 != null && (mine0 == hs0 || prefs.reuseWifi.value)
+            // Auto-accepting with no shared network: the hotspot is the only way, so start it while we reply.
+            if (prefs.autoAccept.value && !sharedOk) preHotspot = scope.async { hotspot.ensureActive() }
             val accepted = if (prefs.autoAccept.value) true else {
                 val d = CompletableDeferred<Boolean>()
                 decision = d
@@ -346,6 +371,7 @@ class TransferEngine(
                 return
             }
             chan.send(ControlMsg.Accept(offer.sessionId))
+            if (preHotspot != null) runCatching { chan.send(ControlMsg.HotspotStarting(offer.sessionId)) }
 
             val key = offer.key
             // We are always the TCP server in this direction: the laptop dials us, on the shared network or our hotspot.
@@ -364,8 +390,8 @@ class TransferEngine(
                 }
                 if (conn == null) {
                     set(Phase.STARTING_HOTSPOT, false, safe, offer.size, "Starting hotspot…")
-                    runCatching { chan.send(ControlMsg.HotspotStarting(offer.sessionId)) } // laptop starts scanning now
-                    val l = hotspot.ensureActive()
+                    if (preHotspot == null) runCatching { chan.send(ControlMsg.HotspotStarting(offer.sessionId)) } // laptop starts scanning now
+                    val l = preHotspot?.await() ?: hotspot.ensureActive()
                     lease = l
                     s.check()
                     chan.send(ControlMsg.HotspotInfo(offer.sessionId, l.startedByUs, l.access.ssid, l.access.password, Endpoint(l.access.ip, Wire.TRANSFER_PORT)))
@@ -393,6 +419,7 @@ class TransferEngine(
         } finally {
             withContext(NonCancellable) {
                 s.abortIo()
+                if (lease == null) preHotspot?.let { j -> runCatching { lease = j.await() } }
                 inbox.close()
                 hotspot.release(lease)
                 release(wake)
