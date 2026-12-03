@@ -607,7 +607,9 @@ async fn handle_receive_request(
 
     // MVP policy: auto-accept (matches the original Linux-receiving
     // behaviour). A future version could prompt via the UI here instead.
-    let accept = ControlMsg::Accept { session_id: session_id.clone() };
+    let accept = ControlMsg::Accept {
+        session_id: session_id.clone(),
+    };
     tokio::select! {
         _ = cancel_rx.changed() => return Err(anyhow!("transfer cancelled")),
         result = ctrl.send(&accept) => result?,
