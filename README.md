@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="Voltless-archbook-daemon/assets/voltless.svg" width="96" height="96" alt="Voltless icon">
+<img src="assets/voltless.png" width="96" height="96" alt="Voltless icon">
 
 <h1>Voltless</h1>
 
