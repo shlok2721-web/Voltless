@@ -10,10 +10,13 @@ use tokio::sync::mpsc;
 
 mod bluetooth;
 mod controller;
+mod discovery;
+mod identity;
 mod keyring;
 mod protocol;
 mod transfer;
 mod wifi;
+mod wifi_control;
 
 use controller::{AppCommand, UiEvent};
 

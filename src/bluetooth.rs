@@ -44,6 +44,72 @@ pub struct BtControl {
 pub struct PairedDevice {
     pub address: Address,
     pub name: String,
+    /// Best-effort classification of "this is plausibly a phone running
+    /// Voltless", used to stop an unrelated bonded peripheral (a speaker, a
+    /// pair of earbuds, a smartwatch, ...) from ever being auto-selected as
+    /// the registered device. See `is_plausible_phone` for how this is
+    /// decided.
+    pub likely_phone: bool,
+}
+
+/// Bluetooth "Class of Device" major device class field (bits 8-12 of the
+/// 24-bit CoD value BlueZ exposes via `Device::class`). See the Bluetooth
+/// Assigned Numbers spec, "Baseband" document, section on Class of Device.
+mod cod_major {
+    pub const MASK: u32 = 0x1F;
+    pub const SHIFT: u32 = 8;
+    pub const COMPUTER: u32 = 0x01;
+    pub const PHONE: u32 = 0x02;
+    pub const AUDIO_VIDEO: u32 = 0x04;
+    pub const WEARABLE: u32 = 0x07;
+    pub const TOY: u32 = 0x08;
+    pub const PERIPHERAL: u32 = 0x05;
+}
+
+fn major_device_class(class: u32) -> u32 {
+    (class >> cod_major::SHIFT) & cod_major::MASK
+}
+
+/// Decides whether a bonded device is a plausible candidate for "the
+/// registered phone", filtering out unrelated peripherals like the
+/// Bluetooth speaker (`S101` / `Speaker(dumb)`) that was previously being
+/// auto-selected instead of the actual Android phone.
+///
+/// Two independent signals, either of which is sufficient:
+/// 1. The device advertises our own `CONTROL_UUID` SPP service -- i.e. it is
+///    actually running Voltless. This is the strongest possible signal and,
+///    when present, is trusted outright regardless of device class.
+/// 2. Failing that (the phone may not have connected yet, so BlueZ may not
+///    have cached its SDP records), the device's Class-of-Device major
+///    class is "Phone" or "Computer" and explicitly NOT one of the classes
+///    that can never be an Android companion phone: Audio/Video (speakers,
+///    headsets, soundbars), Peripheral (keyboards/mice), Wearable, or Toy.
+///    Unlike (1), this is a heuristic -- it can't positively confirm the
+///    device runs Voltless -- so callers should treat it as "worth offering
+///    to the user", not "safe to auto-register silently" when more than one
+///    such candidate exists.
+async fn is_plausible_phone(device: &Device) -> bool {
+    if let Ok(Some(uuids)) = device.uuids().await {
+        if uuids.contains(&CONTROL_UUID) {
+            return true;
+        }
+    }
+    match device.class().await {
+        Ok(Some(class)) => {
+            let major = major_device_class(class);
+            matches!(major, cod_major::PHONE | cod_major::COMPUTER)
+                && !matches!(
+                    major,
+                    cod_major::AUDIO_VIDEO | cod_major::PERIPHERAL | cod_major::WEARABLE | cod_major::TOY
+                )
+        }
+        // No class reported at all: BlueZ hasn't resolved it yet. Rather
+        // than silently treat an unknown device as a candidate phone (which
+        // is exactly how the speaker got picked before), be explicit that
+        // we don't know -- callers surface this as "unconfirmed" instead of
+        // auto-selecting it.
+        _ => false,
+    }
 }
 
 impl BtControl {
@@ -116,13 +182,45 @@ impl BtControl {
                     .ok()
                     .flatten()
                     .unwrap_or_else(|| addr.to_string());
+                let likely_phone = is_plausible_phone(&device).await;
                 out.push(PairedDevice {
                     address: addr,
                     name,
+                    likely_phone,
                 });
             }
         }
         Ok(out)
+    }
+
+    /// Same as [`list_paired_devices`](Self::list_paired_devices) but
+    /// restricted to devices that plausibly are a phone (see
+    /// `is_plausible_phone`). This -- never the raw bonded-device list -- is
+    /// what the Wi-Fi/Bluetooth bootstrap in `controller.rs` auto-registers
+    /// from, so an unrelated peripheral like a Bluetooth speaker can never
+    /// be picked just because it happens to be the only (or first) bonded
+    /// device.
+    pub async fn list_candidate_phones(&self) -> Result<Vec<PairedDevice>> {
+        Ok(self
+            .list_paired_devices()
+            .await?
+            .into_iter()
+            .filter(|d| d.likely_phone)
+            .collect())
+    }
+
+    /// Re-checks a specific, already-registered address against
+    /// [`is_plausible_phone`]. Used defensively on every (re)connect, not
+    /// just at bootstrap: a device registered by an older build (before this
+    /// filtering existed), or a manually-set address, could still be a
+    /// non-phone peripheral. Returns `Ok(true)` only when the device is
+    /// bonded and passes the phone heuristic.
+    pub async fn verify_is_plausible_phone(&self, addr: Address) -> Result<bool> {
+        let device = self.device(addr)?;
+        if !device.is_paired().await.unwrap_or(false) {
+            return Ok(false);
+        }
+        Ok(is_plausible_phone(&device).await)
     }
 
     fn device(&self, addr: Address) -> Result<Device> {
@@ -141,6 +239,16 @@ impl BtControl {
         if !device.is_paired().await.unwrap_or(false) {
             return Err(anyhow!(
                 "{addr} is not paired; pair it with your phone first (bluetoothctl or your DE's Bluetooth settings)"
+            ));
+        }
+        // Defensive re-check, not just at bootstrap: this is what catches a
+        // registration made before this filtering existed (the original
+        // bug -- a speaker's address saved as "the phone") the next time we
+        // actually try to use it, rather than only when it's first chosen.
+        if !is_plausible_phone(&device).await {
+            let name = device.name().await.ok().flatten().unwrap_or_default();
+            return Err(anyhow!(
+                "{addr} ({name}) does not look like a phone (its Bluetooth device class or advertised services don't match); it will not be used as the registered device. Forget it and register the correct phone instead."
             ));
         }
         if !device.is_connected().await.unwrap_or(false) {

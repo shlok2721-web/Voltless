@@ -59,9 +59,50 @@ pub struct Endpoint {
     pub port: u16,
 }
 
+/// `session_id` is required by every variant (for routing) but `Hello` /
+/// `HelloAck` are not scoped to a transfer; both sides send this constant
+/// instead of a real session id for them.
+pub const HANDSHAKE_SESSION: &str = "handshake";
+
 // Serde's default externally-tagged representation, e.g. `{"SendOffer": {...}}`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ControlMsg {
+    /// Sent immediately, in both directions, the moment a Wi-Fi control TCP
+    /// connection is established -- before any other message. This is how
+    /// device identity (`identity.rs`) is authenticated over Wi-Fi: unlike
+    /// Bluetooth, where BlueZ's own pairing/bonding already vouches for the
+    /// peer, a bare TCP connection proves nothing about who is on the other
+    /// end until this exchange happens. Both sides compare `device_id`
+    /// against whatever they have registered; see `controller.rs`'s
+    /// `wifi_handshake`.
+    Hello {
+        session_id: String,
+        device_id: String,
+        device_name: String,
+        /// Transports the sender supports, e.g. `["wifi", "bluetooth"]`.
+        /// Informational only.
+        transports: Vec<String>,
+        /// The sender's own Bluetooth address, when it has one, so a device
+        /// ID learned over Wi-Fi can still be used to reach the same device
+        /// over Bluetooth later (Priority 2 fallback) without a second,
+        /// separate pairing step.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bt_address: Option<String>,
+    },
+
+    /// Reply to `Hello`. `accepted = false` means "I don't recognize this
+    /// device ID and refuse the connection" (for example a device ID
+    /// mismatch once a phone is already registered); the connection is
+    /// closed immediately afterward by whichever side sent it.
+    HelloAck {
+        session_id: String,
+        device_id: String,
+        device_name: String,
+        accepted: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bt_address: Option<String>,
+    },
+
     /// Linux -> Android: "I have a file for you." Carries the AEAD key Linux
     /// generated for this session. `endpoint` is an optional hint: Linux's own
     /// Wi-Fi address, so Android can tell whether both are already on the same
@@ -142,7 +183,9 @@ impl ControlMsg {
     /// in-flight transfer that's waiting for it.
     pub fn session_id(&self) -> &str {
         match self {
-            ControlMsg::SendOffer { session_id, .. }
+            ControlMsg::Hello { session_id, .. }
+            | ControlMsg::HelloAck { session_id, .. }
+            | ControlMsg::SendOffer { session_id, .. }
             | ControlMsg::Accept { session_id }
             | ControlMsg::Reject { session_id, .. }
             | ControlMsg::HotspotInfo { session_id, .. }

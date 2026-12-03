@@ -24,5 +24,10 @@ rand = "0.8"
 chacha20poly1305 = "0.10"
 anyhow = "1"
 futures = "0.3"
-uuid = { version = "1", features = ["v4"] }
+uuid = { version = "1", features = ["v4", "serde"] }
 hex = "0.4"
+
+# mDNS/DNS-SD discovery of the Android companion's Wi-Fi control service, so
+# the two sides can find each other on the local network without any
+# hardcoded IP (DHCP can and does change it) and without Bluetooth.
+mdns-sd = "0.11"
