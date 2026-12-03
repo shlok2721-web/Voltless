@@ -847,9 +847,13 @@ async fn handle_receive_request(
     let dest = unique_destination(&dest_dir, &safe_name).await;
 
     // MVP policy: auto-accept. A future version could prompt via the UI here.
+    let accept_msg = ControlMsg::Accept {
+        session_id: session_id.clone(),
+    };
+
     tokio::select! {
         _ = cancel_rx.changed() => return Err(cancelled()),
-        result = ctrl.send(&ControlMsg::Accept { session_id: session_id.clone() }) => result?,
+        result = ctrl.send(&accept_msg) => result?,
     }
 
     let incoming = IncomingFile {
