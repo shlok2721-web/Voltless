@@ -3,7 +3,7 @@ use gtk::{
     gdk, gio, glib, Application, ApplicationWindow, Box as GtkBox, Button, CssProvider, FileDialog,
     HeaderBar, Image, Label, Orientation, ProgressBar, ScrolledWindow, Window as GtkWindow,
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 use tokio::sync::mpsc;
@@ -386,6 +386,39 @@ entry.voltless-entry:focus-within {
     box-shadow: inset 0 1px 2px @vl_shadow, 0 0 0 3px @vl_accent_tint;
 }
 
+/* ---- Segmented control (appearance switch) ------------------------------ */
+.voltless-segmented {
+    background-color: @vl_ctrl;
+    border: 1px solid @vl_border;
+    border-radius: 999px;
+    padding: 3px;
+    box-shadow: inset 0 1px 2px @vl_shadow;
+}
+.voltless-segmented button {
+    min-height: 32px;
+    padding: 0 18px;
+    border-radius: 999px;
+    border: none;
+    background-image: none;
+    background-color: transparent;
+    box-shadow: none;
+    color: @vl_fg2;
+    font-weight: 500;
+    transition: background-color 160ms ease, color 160ms ease;
+}
+.voltless-segmented button:hover {
+    color: @vl_fg;
+}
+.voltless-segmented button:checked {
+    background-color: @vl_primary;
+    color: @vl_on_primary;
+    box-shadow: 0 2px 8px -2px @vl_shadow;
+}
+.voltless-segmented button:focus-visible {
+    outline: 2px solid @vl_accent;
+    outline-offset: 1px;
+}
+
 /* ---- Scrollbars & tooltips --------------------------------------------- */
 scrollbar {
     background: transparent;
@@ -474,8 +507,64 @@ fn main() -> glib::ExitCode {
     app.run()
 }
 
-/// True when the desktop is using a dark appearance.
-fn system_prefers_dark() -> bool {
+/// User-selectable appearance. `System` follows the desktop light/dark setting.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Appearance {
+    System,
+    Light,
+    Dark,
+}
+
+impl Appearance {
+    fn as_str(self) -> &'static str {
+        match self {
+            Appearance::System => "system",
+            Appearance::Light => "light",
+            Appearance::Dark => "dark",
+        }
+    }
+
+    fn from_str(s: &str) -> Self {
+        match s.trim() {
+            "light" => Appearance::Light,
+            "dark" => Appearance::Dark,
+            _ => Appearance::System,
+        }
+    }
+}
+
+thread_local! {
+    /// Currently selected appearance mode.
+    static MODE: Cell<Appearance> = const { Cell::new(Appearance::System) };
+    /// What the desktop itself asked for, captured before we ever override it.
+    static SYSTEM_DARK: Cell<bool> = const { Cell::new(false) };
+    /// The application stylesheet, kept so it can be reloaded on a mode change.
+    static PROVIDER: RefCell<Option<CssProvider>> = const { RefCell::new(None) };
+}
+
+/// Where the chosen appearance is remembered (separate from settings.json so
+/// the rest of the app's settings handling is untouched).
+fn appearance_path() -> PathBuf {
+    identity::config_dir().join("appearance")
+}
+
+fn load_appearance() -> Appearance {
+    std::fs::read_to_string(appearance_path())
+        .map(|s| Appearance::from_str(&s))
+        .unwrap_or(Appearance::System)
+}
+
+fn save_appearance(mode: Appearance) {
+    let _ = std::fs::create_dir_all(identity::config_dir());
+    let _ = std::fs::write(appearance_path(), mode.as_str());
+}
+
+fn current_appearance() -> Appearance {
+    MODE.with(|m| m.get())
+}
+
+/// True when GTK's settings currently describe a dark desktop.
+fn settings_say_dark() -> bool {
     gtk::Settings::default()
         .map(|s| {
             s.is_gtk_application_prefer_dark_theme()
@@ -486,9 +575,18 @@ fn system_prefers_dark() -> bool {
         .unwrap_or(false)
 }
 
+/// Whether the dark palette should be used right now.
+fn use_dark_palette() -> bool {
+    match current_appearance() {
+        Appearance::Light => false,
+        Appearance::Dark => true,
+        Appearance::System => SYSTEM_DARK.with(|d| d.get()),
+    }
+}
+
 /// Builds the full stylesheet (palette + rules) for the current appearance.
 fn build_css() -> String {
-    let palette = if system_prefers_dark() {
+    let palette = if use_dark_palette() {
         PALETTE_DARK
     } else {
         PALETTE_LIGHT
@@ -496,9 +594,30 @@ fn build_css() -> String {
     format!("{palette}\n{STYLE_CSS}")
 }
 
+fn reload_css() {
+    PROVIDER.with(|p| {
+        if let Some(provider) = p.borrow().as_ref() {
+            provider.load_from_data(&build_css());
+        }
+    });
+}
+
+/// Switches the appearance live (and keeps GTK's own widgets, such as the
+/// window buttons and scrollbars, in step with it).
+fn apply_appearance(mode: Appearance) {
+    MODE.with(|m| m.set(mode));
+    if let Some(settings) = gtk::Settings::default() {
+        settings.set_gtk_application_prefer_dark_theme(use_dark_palette());
+    }
+    reload_css();
+}
+
 /// Installs the application stylesheet for the default display and keeps it
-/// in sync with the system light/dark setting.
+/// in sync with the chosen appearance and the system light/dark setting.
 fn load_css() {
+    SYSTEM_DARK.with(|d| d.set(settings_say_dark()));
+    MODE.with(|m| m.set(load_appearance()));
+
     let provider = CssProvider::new();
     provider.load_from_data(&build_css());
     if let Some(display) = gdk::Display::default() {
@@ -508,14 +627,25 @@ fn load_css() {
             gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
         );
     }
+    PROVIDER.with(|p| *p.borrow_mut() = Some(provider));
+
     if let Some(settings) = gtk::Settings::default() {
-        let p = provider.clone();
-        settings.connect_gtk_application_prefer_dark_theme_notify(move |_| {
-            p.load_from_data(&build_css());
+        // Make GTK's own widgets match a forced Light/Dark choice at startup.
+        if current_appearance() != Appearance::System {
+            settings.set_gtk_application_prefer_dark_theme(use_dark_palette());
+        }
+        // Only follow desktop changes while in System mode.
+        settings.connect_gtk_application_prefer_dark_theme_notify(|_| {
+            if current_appearance() == Appearance::System {
+                SYSTEM_DARK.with(|d| d.set(settings_say_dark()));
+                reload_css();
+            }
         });
-        let p = provider.clone();
-        settings.connect_gtk_theme_name_notify(move |_| {
-            p.load_from_data(&build_css());
+        settings.connect_gtk_theme_name_notify(|_| {
+            if current_appearance() == Appearance::System {
+                SYSTEM_DARK.with(|d| d.set(settings_say_dark()));
+                reload_css();
+            }
         });
     }
 }
@@ -1008,7 +1138,7 @@ fn open_settings_dialog(parent: &ApplicationWindow, cmd_tx: mpsc::UnboundedSende
         .transient_for(parent)
         .modal(true)
         .default_width(460)
-        .default_height(760)
+        .default_height(820)
         .build();
     settings_window.add_css_class("voltless-window");
 
@@ -1035,6 +1165,45 @@ fn open_settings_dialog(parent: &ApplicationWindow, cmd_tx: mpsc::UnboundedSende
     box_.append(&info_label);
 
     let cfg = settings::load();
+
+    // --- Appearance: System / Light / Dark.
+    box_.append(&settings_section("Appearance"));
+    let appearance_group = settings_group();
+    let appearance_row = settings_row();
+    appearance_row.append(&text_block(
+        "Theme",
+        Some("Match your system, or always use light or dark."),
+    ));
+    let segmented = GtkBox::new(Orientation::Horizontal, 2);
+    segmented.add_css_class("voltless-segmented");
+    segmented.set_homogeneous(true);
+    let seg_system = gtk::ToggleButton::with_label("System");
+    let seg_light = gtk::ToggleButton::with_label("Light");
+    let seg_dark = gtk::ToggleButton::with_label("Dark");
+    seg_light.set_group(Some(&seg_system));
+    seg_dark.set_group(Some(&seg_system));
+    match current_appearance() {
+        Appearance::System => seg_system.set_active(true),
+        Appearance::Light => seg_light.set_active(true),
+        Appearance::Dark => seg_dark.set_active(true),
+    }
+    for (button, mode) in [
+        (&seg_system, Appearance::System),
+        (&seg_light, Appearance::Light),
+        (&seg_dark, Appearance::Dark),
+    ] {
+        button.set_hexpand(true);
+        segmented.append(button);
+        button.connect_toggled(move |b| {
+            if b.is_active() {
+                apply_appearance(mode);
+                save_appearance(mode);
+            }
+        });
+    }
+    appearance_row.append(&segmented);
+    appearance_group.append(&appearance_row);
+    box_.append(&appearance_group);
 
     // --- Phone Bluetooth address (manual override for discovery).
     box_.append(&settings_section("Phone"));
