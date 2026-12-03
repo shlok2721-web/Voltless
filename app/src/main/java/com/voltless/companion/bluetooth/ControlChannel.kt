@@ -15,7 +15,29 @@ import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
+import java.net.Socket
 import java.util.concurrent.ConcurrentHashMap
+
+/** The other end of a [ControlChannel], independent of transport. [id] is the Bluetooth address or the persistent device ID. */
+interface RemoteDevice {
+    val name: String
+    val id: String?
+    /** "bluetooth" or "wifi" (same labels as the Hello `transports` list). */
+    val transport: String
+}
+
+class BluetoothRemote(val device: BluetoothDevice) : RemoteDevice {
+    @android.annotation.SuppressLint("MissingPermission")
+    override val name: String get() = runCatching { device.name }.getOrNull() ?: "laptop"
+    override val id: String get() = device.address
+    override val transport: String get() = "bluetooth"
+}
+
+class WifiRemote(override val name: String, override val id: String?) : RemoteDevice {
+    override val transport: String get() = "wifi"
+}
 
 /**
  * Newline-delimited JSON over one RFCOMM socket. The channel is long-lived and shared: a reader coroutine routes every
@@ -23,11 +45,27 @@ import java.util.concurrent.ConcurrentHashMap
  * messages; everything else (new offers from the laptop, stray late messages) lands in [idle], which the engine's
  * idle loop consumes. This lets an outgoing transfer and the idle listener use the same socket without stealing
  * each other's messages.
+ *
+ * The channel is transport-agnostic: it only needs an input/output stream pair, a [RemoteDevice] description and a way
+ * to close the underlying socket. Use [forBluetooth] / [forWifi] to build one.
  */
-class ControlChannel(private val socket: BluetoothSocket, val remote: BluetoothDevice, scope: CoroutineScope) : Closeable {
+class ControlChannel(
+    private val input: InputStream,
+    private val out: OutputStream,
+    @Volatile var remote: RemoteDevice,
+    private val closer: () -> Unit,
+    scope: CoroutineScope,
+) : Closeable {
+    companion object {
+        fun forBluetooth(socket: BluetoothSocket, device: BluetoothDevice, scope: CoroutineScope) =
+            ControlChannel(socket.inputStream, socket.outputStream, BluetoothRemote(device), { socket.close() }, scope)
+
+        fun forWifi(socket: Socket, remote: RemoteDevice, scope: CoroutineScope) =
+            ControlChannel(socket.getInputStream(), socket.getOutputStream(), remote, { socket.close() }, scope)
+    }
+
     private val general = Channel<ControlMsg>(Channel.UNLIMITED)
     private val routes = ConcurrentHashMap<String, Channel<ControlMsg>>()
-    private val out = socket.outputStream
     @Volatile var isClosed = false
         private set
 
@@ -37,7 +75,7 @@ class ControlChannel(private val socket: BluetoothSocket, val remote: BluetoothD
         suspend fun recv(timeoutMs: Long = Long.MAX_VALUE): ControlMsg {
             val r = withTimeoutOrNull(timeoutMs) { queue.receiveCatching() }
                 ?: throw IOException("Timed out waiting for the laptop")
-            return r.getOrNull() ?: throw IOException("Bluetooth control channel closed")
+            return r.getOrNull() ?: throw IOException("Control channel closed")
         }
 
         override fun close() {
@@ -64,7 +102,6 @@ class ControlChannel(private val socket: BluetoothSocket, val remote: BluetoothD
 
     private fun readLoop() {
         try {
-            val input = socket.inputStream
             val line = ByteArrayOutputStream()
             val tmp = ByteArray(4096)
             while (true) {
@@ -100,6 +137,6 @@ class ControlChannel(private val socket: BluetoothSocket, val remote: BluetoothD
 
     override fun close() {
         isClosed = true
-        runCatching { socket.close() }
+        runCatching { closer() }
     }
 }

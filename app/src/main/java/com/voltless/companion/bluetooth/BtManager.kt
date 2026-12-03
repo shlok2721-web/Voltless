@@ -2,6 +2,7 @@ package com.voltless.companion.bluetooth
 
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothClass
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothServerSocket
@@ -13,11 +14,13 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.util.Log
 import androidx.core.content.ContextCompat
+import com.voltless.companion.core.Handshake
 import com.voltless.companion.core.Prefs
 import com.voltless.companion.core.UserError
 import com.voltless.companion.core.ioCancellable
 import com.voltless.companion.protocol.Wire
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -83,8 +86,37 @@ class BtManager(private val ctx: Context, private val prefs: Prefs, private val 
         runCatching { aclConnected.value = dev.javaClass.getMethod("isConnected").invoke(dev) as Boolean }
     }
 
-    fun bondedDevices(): List<BluetoothDevice> =
-        if (!hasPermission()) emptyList() else adapter?.bondedDevices?.toList().orEmpty()
+    /** True if [d] advertises the Voltless SPP service (strongest signal; from the cached SDP records). */
+    private fun hasVoltlessService(d: BluetoothDevice): Boolean =
+        d.uuids?.any { it.uuid == uuid } == true
+
+    /**
+     * Same two-signal logic as `is_plausible_phone` in the Linux daemon (mirrored for the laptop side):
+     *  1. the device advertises our SERVICE_UUID -> trusted outright; otherwise
+     *  2. its major device class is Computer or Phone and NOT Audio/Video, Peripheral, Wearable or Toy.
+     * This stops an unrelated bonded device (a speaker, earbuds, a watch...) from being offered or picked.
+     */
+    fun isPlausibleLaptop(d: BluetoothDevice): Boolean {
+        if (hasVoltlessService(d)) return true
+        val major = d.bluetoothClass?.majorDeviceClass ?: return false
+        return when (major) {
+            BluetoothClass.Device.Major.AUDIO_VIDEO,
+            BluetoothClass.Device.Major.PERIPHERAL,
+            BluetoothClass.Device.Major.WEARABLE,
+            BluetoothClass.Device.Major.TOY -> false
+            BluetoothClass.Device.Major.COMPUTER, BluetoothClass.Device.Major.PHONE -> true
+            else -> false
+        }
+    }
+
+    /** Bonded devices that plausibly are the laptop, devices advertising our service first. */
+    fun bondedDevices(): List<BluetoothDevice> {
+        if (!hasPermission()) return emptyList()
+        val all = adapter?.bondedDevices?.toList().orEmpty()
+        // Best effort: refresh cached SDP records so a UUID match is seen next time even if absent now.
+        all.forEach { d -> if (d.uuids == null) runCatching { d.fetchUuidsWithSdp() } }
+        return all.filter { isPlausibleLaptop(it) }.sortedByDescending { hasVoltlessService(it) }
+    }
 
     fun registeredDevice(): BluetoothDevice? {
         val addr = prefs.deviceAddress.value ?: return null
@@ -111,8 +143,18 @@ class BtManager(private val ctx: Context, private val prefs: Prefs, private val 
                             dev.bondState == BluetoothDevice.BOND_BONDED
                         if (!ok) { Log.w("Voltless", "rejected RFCOMM from unregistered device"); runCatching { sock.close() }; continue }
                         aclConnected.value = true
-                        val ch = ControlChannel(sock, dev, scope)
-                        scope.launch { try { onIncoming?.invoke(ch) } finally { ch.close() } }
+                        val ch = ControlChannel.forBluetooth(sock, dev, scope)
+                        scope.launch {
+                            try {
+                                // Same Hello/HelloAck identity exchange as over Wi-Fi (see Handshake).
+                                val peer = Handshake.server(ch, prefs.deviceId, prefs.peerId.value)
+                                if (peer == null) { Log.w("Voltless", "rejected Bluetooth peer: device id mismatch"); return@launch }
+                                prefs.rememberPeer(peer.id, peer.name, null)
+                                onIncoming?.invoke(ch)
+                            } catch (e: IOException) {
+                                Log.w("Voltless", "Bluetooth handshake failed: ${e.message}")
+                            } finally { ch.close() }
+                        }
                     }
                 } catch (_: IOException) {
                 } finally {
@@ -143,7 +185,16 @@ class BtManager(private val ctx: Context, private val prefs: Prefs, private val 
             try {
                 ioCancellable(onCancel = { sock.close() }) { sock.connect() }
                 aclConnected.value = true
-                return ControlChannel(sock, device, scope)
+                val ch = ControlChannel.forBluetooth(sock, device, scope)
+                try {
+                    val peer = Handshake.client(ch, prefs.deviceId, prefs.peerId.value)
+                    prefs.rememberPeer(peer.id, peer.name, null)
+                    return ch
+                } catch (e: Throwable) {
+                    ch.close()
+                    if (e is CancellationException) throw e
+                    throw UserError(e.message ?: "Bluetooth handshake with the laptop failed.")
+                }
             } catch (e: IOException) {
                 last = e.message
                 runCatching { sock.close() }

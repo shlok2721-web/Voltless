@@ -1,6 +1,6 @@
 package com.voltless.companion.core
 
-import android.bluetooth.BluetoothDevice
+import android.util.Log
 import android.content.Context
 import android.net.Uri
 import android.os.ParcelFileDescriptor
@@ -8,6 +8,7 @@ import android.os.PowerManager
 import android.provider.OpenableColumns
 import com.voltless.companion.bluetooth.BtManager
 import com.voltless.companion.bluetooth.ControlChannel
+import com.voltless.companion.wifi.WifiControlManager
 import com.voltless.companion.hotspot.HotspotManager
 import com.voltless.companion.protocol.ControlMsg
 import com.voltless.companion.protocol.Endpoint
@@ -86,6 +87,7 @@ class TransferEngine(
     private val ctx: Context,
     private val prefs: Prefs,
     private val bt: BtManager,
+    private val wifi: WifiControlManager,
     private val hotspot: HotspotManager,
     private val notifier: Notifier,
     private val scope: CoroutineScope,
@@ -144,10 +146,26 @@ class TransferEngine(
         }
     }
 
-    /** Reuses the live channel to [device], or opens one (and serves it, so the laptop can also send over it). */
-    private suspend fun obtainChannel(device: BluetoothDevice): ControlChannel {
-        active?.let { if (!it.isClosed && it.remote.address.equals(device.address, ignoreCase = true)) return it }
-        val ch = bt.connect(device)
+    /**
+     * Reuses the live channel to the laptop, or opens one (and serves it, so the laptop can also send over it).
+     * Priority 1 is Wi-Fi (last endpoint, then NSD discovery); Priority 2 is Bluetooth. Same order as the Linux
+     * daemon's `ensure_link_any`. Every channel returned has already passed the Hello/HelloAck handshake.
+     */
+    private suspend fun obtainChannel(): ControlChannel {
+        active?.let { if (!it.isClosed) return it }
+        val viaWifi = try {
+            wifi.connect()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.i("Voltless", "Wi-Fi control unavailable (${e.message}); falling back to Bluetooth")
+            null
+        }
+        val ch = viaWifi ?: run {
+            val device = bt.registeredDevice()
+                ?: throw UserError("Could not find your laptop on Wi-Fi, and no laptop is registered over Bluetooth. Join the same Wi-Fi network as the laptop, or choose it in Settings.")
+            bt.connect(device)
+        }
         active = ch
         scope.launch { handleIncoming(ch) }
         return ch
@@ -167,7 +185,6 @@ class TransferEngine(
         val speed = Speed()
         try {
             set(Phase.PREPARING, true, meta.name, 0, "Reading file…")
-            val device = bt.registeredDevice() ?: throw UserError("No laptop is registered. Open Settings and choose your laptop.")
             meta = readMeta(uri)
             val file: ParcelFileDescriptor = withContext(Dispatchers.IO) { ctx.contentResolver.openFileDescriptor(uri, "r") } ?: throw UserError("Cannot open the selected file.")
             pfd = file
@@ -182,8 +199,8 @@ class TransferEngine(
             val key = ByteArray(32).also { rng.nextBytes(it) }
 
             // Reach the laptop over Bluetooth first, so we never start a hotspot for a laptop that isn't there.
-            set(Phase.CONNECTING_BT, true, m.name, m.size, "Connecting to ${device.name ?: "laptop"} over Bluetooth…")
-            var ctl = obtainChannel(device)
+            set(Phase.CONNECTING_BT, true, m.name, m.size, "Connecting to ${prefs.deviceName.value ?: "laptop"}…")
+            var ctl = obtainChannel()
             chan = ctl
             var inb = ctl.session(s.id)
             inbox = inb
@@ -212,7 +229,7 @@ class TransferEngine(
             } catch (_: IOException) {
                 // The cached channel was stale: open a fresh one and retry once.
                 inb.close(); ctl.close()
-                ctl = obtainChannel(device)
+                ctl = obtainChannel()
                 chan = ctl
                 inb = ctl.session(s.id)
                 inbox = inb
@@ -294,7 +311,7 @@ class TransferEngine(
         session = s
         job = null // cancel() works cooperatively here, so the channel's serve loop keeps running
         val inbox = chan.session(offer.sessionId)
-        val from = chan.remote.name ?: "laptop"
+        val from = chan.remote.name
         var meta = Meta(offer.filename, offer.size)
         var lease: HotspotManager.Lease? = null
         var target: IncomingFile? = null

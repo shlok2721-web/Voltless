@@ -56,6 +56,7 @@ fun SettingsScreen(onBack: () -> Unit, onPickFolder: () -> Unit) {
     val scope = rememberCoroutineScope()
     val devName by Core.prefs.deviceName.collectAsStateWithLifecycle()
     val devAddr by Core.prefs.deviceAddress.collectAsStateWithLifecycle()
+    val peerId by Core.prefs.peerId.collectAsStateWithLifecycle()
     val listening by Core.prefs.listening.collectAsStateWithLifecycle()
     val autoAccept by Core.prefs.autoAccept.collectAsStateWithLifecycle()
     val tree by Core.prefs.saveTree.collectAsStateWithLifecycle()
@@ -76,13 +77,13 @@ fun SettingsScreen(onBack: () -> Unit, onPickFolder: () -> Unit) {
 
             SectionTitle("Laptop")
             VCard {
-                SettingRow(devName ?: "No laptop registered", devAddr ?: "Pair your laptop in Bluetooth settings first, then choose it here.")
+                SettingRow(devName ?: "No laptop registered", devAddr ?: if (peerId != null) "Linked over Wi-Fi" else "Open Voltless on your laptop (same Wi-Fi), or pair it in Bluetooth settings and choose it here.")
                 Spacer(Modifier.height(8.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(onClick = { showPicker = true }) { Text(if (devAddr == null) "Choose laptop" else "Change") }
                     OutlinedButton(onClick = { ctx.startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }) { Text("Bluetooth settings") }
                 }
-                if (devAddr != null) {
+                if (devAddr != null || peerId != null) {
                     TextButton(onClick = { Core.prefs.forgetDevice() }) { Text("Forget this laptop", color = MaterialTheme.colorScheme.error) }
                 }
             }

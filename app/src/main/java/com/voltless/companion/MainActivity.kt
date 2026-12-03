@@ -83,7 +83,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
-        if (Core.prefs.listening.value && Core.prefs.deviceAddress.value != null && Core.bt.hasPermission()) Core.startService(this)
+        if (Core.prefs.listening.value) Core.startService(this)
     }
 
     private fun onSendClicked() {
@@ -120,15 +120,11 @@ class MainActivity : ComponentActivity() {
 
     private fun afterPermissions() {
         if (pending == null) {
-            if (Core.prefs.listening.value && Core.prefs.deviceAddress.value != null && Core.bt.hasPermission()) Core.startService(this)
+            if (Core.prefs.listening.value) Core.startService(this)
             return
         }
-        if (!Perms.bluetoothGranted(this)) { pending = null; toast("Bluetooth (nearby devices) permission is required."); return }
-        if (!Core.bt.isEnabled) {
-            // Android requires user consent to turn Bluetooth on; it cannot be enabled silently.
-            btEnableLauncher.launch(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE))
-            return
-        }
+        // Wi-Fi is tried first, so Bluetooth being off (or its permission missing) must not block a send. If Wi-Fi
+        // turns out not to reach the laptop, the engine reports the Bluetooth problem itself (see BtManager.connect).
         runPending()
     }
 

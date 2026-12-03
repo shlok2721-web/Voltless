@@ -7,6 +7,15 @@ import org.json.JSONObject
 object Wire {
     const val SERVICE_UUID = "7b1a9b5c-2b7e-4b9b-9b1a-7f3c1e2d4a01"
     const val TRANSFER_PORT = 51117
+
+    /** Wi-Fi control channel port. Same value as `wifi_control::CONTROL_PORT` in the Linux daemon. */
+    const val CONTROL_PORT = 51118
+
+    /** mDNS/DNS-SD service type. Linux uses `_voltless-ctrl._tcp.local.`; Android's NSD strips the trailing dot/local. */
+    const val SERVICE_TYPE = "_voltless-ctrl._tcp"
+
+    /** `session_id` carried by Hello/HelloAck (same as `HANDSHAKE_SESSION` in protocol.rs). */
+    const val HANDSHAKE_SESSION = "handshake"
     const val CHUNK = 64 * 1024
     const val TAG_LEN = 16
     const val MAX_LINE = 1 shl 20
@@ -64,6 +73,24 @@ sealed class ControlMsg {
     /** Linux -> Android: the laptop's listening endpoint. The key is NOT repeated here. */
     class ReceiveReady(override val sessionId: String, val endpoint: Endpoint) : ControlMsg()
 
+    /** Either side -> other, first message on a new control channel (any transport). Mirrors `ControlMsg::Hello`. */
+    class Hello(
+        override val sessionId: String,
+        val deviceId: String,
+        val deviceName: String,
+        val transports: List<String>,
+        val btAddress: String?,
+    ) : ControlMsg()
+
+    /** Reply to [Hello]. `accepted = false` means the sender refuses the connection. Mirrors `ControlMsg::HelloAck`. */
+    class HelloAck(
+        override val sessionId: String,
+        val deviceId: String,
+        val deviceName: String,
+        val accepted: Boolean,
+        val btAddress: String?,
+    ) : ControlMsg()
+
     class Cancel(override val sessionId: String) : ControlMsg()
     class Done(override val sessionId: String, val ok: Boolean, val message: String) : ControlMsg()
 
@@ -73,6 +100,14 @@ sealed class ControlMsg {
                 .put("session_id", sessionId).put("filename", filename).put("size", size)
                 .put("sha256", sha256).put("key", keyJson(key))
                 .also { if (endpoint != null) it.put("endpoint", endpoint.toJson()) }
+            is Hello -> "Hello" to JSONObject()
+                .put("session_id", sessionId).put("device_id", deviceId).put("device_name", deviceName)
+                .put("transports", JSONArray(transports))
+                .also { if (btAddress != null) it.put("bt_address", btAddress) }
+            is HelloAck -> "HelloAck" to JSONObject()
+                .put("session_id", sessionId).put("device_id", deviceId).put("device_name", deviceName)
+                .put("accepted", accepted)
+                .also { if (btAddress != null) it.put("bt_address", btAddress) }
             is Accept -> "Accept" to JSONObject().put("session_id", sessionId)
             is Reject -> "Reject" to JSONObject().put("session_id", sessionId).put("reason", reason)
             is HotspotInfo -> "HotspotInfo" to JSONObject()
@@ -105,6 +140,15 @@ sealed class ControlMsg {
                     "SendOffer" -> SendOffer(
                         sid, b.getString("filename"), b.getLong("size"), b.getString("sha256"),
                         keyOf(b.getJSONArray("key")), optEndpoint(b),
+                    )
+                    "Hello" -> Hello(
+                        sid, b.getString("device_id"), b.getString("device_name"),
+                        b.optJSONArray("transports")?.let { a -> (0 until a.length()).map { a.getString(it) } } ?: emptyList(),
+                        optString(b, "bt_address"),
+                    )
+                    "HelloAck" -> HelloAck(
+                        sid, b.getString("device_id"), b.getString("device_name"),
+                        b.getBoolean("accepted"), optString(b, "bt_address"),
                     )
                     "Accept" -> Accept(sid)
                     "Reject" -> Reject(sid, b.getString("reason"))

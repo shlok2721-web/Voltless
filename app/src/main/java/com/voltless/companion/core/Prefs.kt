@@ -7,6 +7,7 @@ import android.util.Base64
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.UUID
 import java.security.KeyStore
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -57,6 +58,18 @@ private object SecretBox {
 class Prefs(ctx: Context) {
     private val sp = ctx.getSharedPreferences("voltless", Context.MODE_PRIVATE)
 
+    /**
+     * This install's own persistent identity (random UUID, generated once). The Android-side equivalent of the Linux
+     * daemon's `identity::SelfIdentity`. Never a MAC/SSID/IP.
+     */
+    val deviceId: String = sp.getString("self_id", null)
+        ?: UUID.randomUUID().toString().also { sp.edit().putString("self_id", it).apply() }
+
+    /** Registered laptop's persistent device ID (learned from a Hello/HelloAck handshake), if any. */
+    val peerId = MutableStateFlow(sp.getString("peer_id", null))
+    /** Last `ip:port` the laptop's Wi-Fi control service was reached on: only a first guess before mDNS discovery. */
+    val peerEndpoint = MutableStateFlow(sp.getString("peer_ep", null))
+
     val deviceAddress = MutableStateFlow(sp.getString("dev_addr", null))
     val deviceName = MutableStateFlow(sp.getString("dev_name", null))
     val listening = MutableStateFlow(sp.getBoolean("listening", true))
@@ -68,14 +81,31 @@ class Prefs(ctx: Context) {
     val manualPass = MutableStateFlow(SecretBox.open(sp.getString("man_pass", null)))
     val history = MutableStateFlow(loadHistory())
 
+    /** True if a laptop is registered over either transport. */
+    fun hasPeer() = deviceAddress.value != null || peerId.value != null
+
+    /** Records the laptop we just completed a handshake with (the Android mirror of `identity::remember`). */
+    fun rememberPeer(id: String, name: String, endpoint: String?) {
+        val e = sp.edit().putString("peer_id", id)
+        if (endpoint != null) e.putString("peer_ep", endpoint)
+        if (deviceAddress.value == null) e.putString("dev_name", name)
+        e.apply()
+        peerId.value = id
+        if (endpoint != null) peerEndpoint.value = endpoint
+        if (deviceAddress.value == null) deviceName.value = name
+    }
+
     fun registerDevice(address: String, name: String) {
-        sp.edit().putString("dev_addr", address).putString("dev_name", name).apply()
+        // Choosing a (possibly different) laptop invalidates the old laptop's persistent ID; it is relearned by handshake.
+        sp.edit().putString("dev_addr", address).putString("dev_name", name).remove("peer_id").remove("peer_ep").apply()
         deviceAddress.value = address; deviceName.value = name
+        peerId.value = null; peerEndpoint.value = null
     }
 
     fun forgetDevice() {
-        sp.edit().remove("dev_addr").remove("dev_name").apply()
+        sp.edit().remove("dev_addr").remove("dev_name").remove("peer_id").remove("peer_ep").apply()
         deviceAddress.value = null; deviceName.value = null
+        peerId.value = null; peerEndpoint.value = null
     }
 
     fun setListening(v: Boolean) { sp.edit().putBoolean("listening", v).apply(); listening.value = v }

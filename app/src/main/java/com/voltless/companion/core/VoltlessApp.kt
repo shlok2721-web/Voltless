@@ -9,6 +9,7 @@ import androidx.core.content.ContextCompat
 import com.voltless.companion.bluetooth.BtManager
 import com.voltless.companion.hotspot.HotspotManager
 import com.voltless.companion.hotspot.ShizukuBridge
+import com.voltless.companion.wifi.WifiControlManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -19,6 +20,7 @@ object Core {
     lateinit var prefs: Prefs
     lateinit var notifier: Notifier
     lateinit var bt: BtManager
+    lateinit var wifi: WifiControlManager
     lateinit var hotspot: HotspotManager
     lateinit var engine: TransferEngine
     private var ready = false
@@ -29,9 +31,11 @@ object Core {
         prefs = Prefs(app)
         notifier = Notifier(app)
         bt = BtManager(app, prefs, scope)
+        wifi = WifiControlManager(app, prefs, scope)
         hotspot = HotspotManager(app, prefs, scope)
-        engine = TransferEngine(app, prefs, bt, hotspot, notifier, scope)
+        engine = TransferEngine(app, prefs, bt, wifi, hotspot, notifier, scope)
         bt.onIncoming = { engine.handleIncoming(it) }
+        wifi.onIncoming = { engine.handleIncoming(it) }
         ShizukuBridge.init()
     }
 

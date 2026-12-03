@@ -56,6 +56,7 @@ fun HomeScreen(
     val offer by Core.engine.pendingOffer.collectAsStateWithLifecycle()
     val devName by Core.prefs.deviceName.collectAsStateWithLifecycle()
     val devAddr by Core.prefs.deviceAddress.collectAsStateWithLifecycle()
+    val peerId by Core.prefs.peerId.collectAsStateWithLifecycle()
     val btOn by Core.bt.enabled.collectAsStateWithLifecycle()
     val acl by Core.bt.aclConnected.collectAsStateWithLifecycle()
     val btListening by Core.bt.listening.collectAsStateWithLifecycle()
@@ -113,11 +114,11 @@ fun HomeScreen(
                     Column(Modifier.weight(1f)) {
                         Text(devName ?: "No laptop selected", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Text(
-                            if (devAddr == null) "Pair it in Bluetooth settings, then choose it here" else devAddr!!,
+                            devAddr ?: if (peerId != null) "Linked over Wi-Fi" else "Join the same Wi-Fi as your laptop, or pair it in Bluetooth settings",
                             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
-                    if (devAddr == null) TextButton(onClick = onOpenSettings) { Text("Choose") }
+                    if (devAddr == null && peerId == null) TextButton(onClick = onOpenSettings) { Text("Choose") }
                 }
                 Spacer(Modifier.height(14.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
