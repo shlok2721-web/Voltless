@@ -71,7 +71,10 @@ pub async fn radio_enabled() -> Result<bool> {
 pub async fn enable_radio() -> Result<()> {
     // A soft rfkill block makes `nmcli radio wifi on` appear to succeed while
     // the radio stays down, so clear it first (harmless if rfkill is absent).
-    let _ = Command::new("rfkill").args(["unblock", "wifi"]).status().await;
+    let _ = Command::new("rfkill")
+        .args(["unblock", "wifi"])
+        .status()
+        .await;
     let status = Command::new("nmcli")
         .args(["radio", "wifi", "on"])
         .status()
@@ -300,7 +303,18 @@ pub async fn connect_to_hotspot(ssid: &str, password: Option<&str>) -> Result<bo
         //    instead of waiting for it to appear in a scan result.
         if !existed_before && !created {
             let mut add = Command::new("nmcli");
-            add.args(["connection", "add", "type", "wifi", "con-name", ssid, "ssid", ssid, "802-11-wireless.hidden", "yes"]);
+            add.args([
+                "connection",
+                "add",
+                "type",
+                "wifi",
+                "con-name",
+                ssid,
+                "ssid",
+                ssid,
+                "802-11-wireless.hidden",
+                "yes",
+            ]);
             if let Some(iface) = &iface {
                 add.args(["ifname", iface]);
             }
@@ -348,7 +362,9 @@ pub async fn connect_to_hotspot(ssid: &str, password: Option<&str>) -> Result<bo
             if created {
                 let _ = disconnect_hotspot(ssid).await;
             }
-            return Err(anyhow!("nmcli could not join hotspot '{ssid}' ({last_err})"));
+            return Err(anyhow!(
+                "nmcli could not join hotspot '{ssid}' ({last_err})"
+            ));
         }
         tokio::time::sleep(Duration::from_millis(800)).await;
     }
@@ -375,7 +391,10 @@ impl ScanBurst {
     pub fn start() -> Self {
         Self(tokio::spawn(async {
             for _ in 0..50 {
-                let _ = Command::new("nmcli").args(["device", "wifi", "rescan"]).status().await;
+                let _ = Command::new("nmcli")
+                    .args(["device", "wifi", "rescan"])
+                    .status()
+                    .await;
                 tokio::time::sleep(Duration::from_millis(1200)).await;
             }
         }))
