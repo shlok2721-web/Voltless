@@ -49,7 +49,12 @@ impl Advertiser {
 
         let host_name = format!(
             "voltless-{}.local.",
-            device_id.simple().to_string().chars().take(8).collect::<String>()
+            device_id
+                .simple()
+                .to_string()
+                .chars()
+                .take(8)
+                .collect::<String>()
         );
         let instance_name = device_name.to_string();
 
