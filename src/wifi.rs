@@ -285,10 +285,7 @@ pub async fn connect_to_hotspot(ssid: &str, password: Option<&str>) -> Result<bo
     // If the caller gives up (cancel / timeout) the join must not keep going
     // in the background and surprise us after we have "restored" the network.
     cmd.kill_on_drop(true);
-    let status = cmd
-        .status()
-        .await
-        .context("failed to invoke nmcli")?;
+    let status = cmd.status().await.context("failed to invoke nmcli")?;
     if !status.success() {
         return Err(anyhow!(
             "nmcli failed to join hotspot '{ssid}' (wrong password, out of range, or timed out)"

@@ -654,15 +654,7 @@ async fn do_send(
 ) -> Result<()> {
     let session_id = uuid::Uuid::new_v4().to_string();
     let mut guard = NetGuard::default();
-    let result = send_session(
-        ctrl,
-        path,
-        &session_id,
-        ui_tx,
-        &mut cancel_rx,
-        &mut guard,
-    )
-    .await;
+    let result = send_session(ctrl, path, &session_id, ui_tx, &mut cancel_rx, &mut guard).await;
     guard.restore().await;
 
     match &result {
