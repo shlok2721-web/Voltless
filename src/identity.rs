@@ -180,3 +180,17 @@ pub fn remember(
 pub fn forget_all() -> Result<()> {
     save_registry(&Registry::default())
 }
+
+/// Drops every remembered device except `keep`. Used when a Bluetooth-bonded
+/// phone shows up with a new persistent ID (reinstalled app, cleared data):
+/// the old entry is stale and would otherwise make `only_known_device`
+/// ambiguous forever.
+pub fn keep_only(keep: Uuid) -> Result<()> {
+    let mut reg = load_registry();
+    let before = reg.devices.len();
+    reg.devices.retain(|id, _| *id == keep);
+    if reg.devices.len() != before {
+        save_registry(&reg)?;
+    }
+    Ok(())
+}

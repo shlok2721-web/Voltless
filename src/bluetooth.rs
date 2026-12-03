@@ -140,10 +140,7 @@ async fn is_plausible_phone(device: &Device) -> bool {
             matches!(major, cod_major::PHONE | cod_major::COMPUTER)
                 && !matches!(
                     major,
-                    cod_major::AUDIO_VIDEO
-                        | cod_major::PERIPHERAL
-                        | cod_major::WEARABLE
-                        | cod_major::TOY
+                    cod_major::AUDIO_VIDEO | cod_major::PERIPHERAL | cod_major::WEARABLE | cod_major::TOY
                 )
         }
         // No class reported at all: BlueZ hasn't resolved it yet. Rather
@@ -170,7 +167,10 @@ impl BtControl {
             name: Some("airdrop-lan-control".to_string()),
             require_authentication: Some(true),
             require_authorization: Some(false),
-            auto_connect: Some(true),
+            // BlueZ must NOT open RFCOMM channels on its own: an unrequested
+            // connection has no clear dialer/acceptor, which is what made both
+            // ends wait for the other's Hello. We connect explicitly instead.
+            auto_connect: Some(false),
             ..Default::default()
         };
         let profile_handle = session
@@ -196,19 +196,25 @@ impl BtControl {
         if self.adapter.is_powered().await.unwrap_or(false) {
             return Ok(());
         }
-        self.adapter
-            .set_powered(true)
-            .await
-            .context("failed to power on the Bluetooth adapter (check permissions / rfkill)")?;
-        for _ in 0..20 {
+        if self.adapter.set_powered(true).await.is_err() {
+            // Usually a soft rfkill block (airplane mode / a hotkey).
+            let _ = tokio::process::Command::new("rfkill")
+                .args(["unblock", "bluetooth"])
+                .status()
+                .await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            self.adapter
+                .set_powered(true)
+                .await
+                .context("failed to power on the Bluetooth adapter (check permissions / rfkill)")?;
+        }
+        for _ in 0..24 {
             if self.adapter.is_powered().await.unwrap_or(false) {
                 return Ok(());
             }
-            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            tokio::time::sleep(Duration::from_millis(250)).await;
         }
-        Err(anyhow!(
-            "Bluetooth adapter did not report powered-on in time"
-        ))
+        Err(anyhow!("Bluetooth adapter did not report powered-on in time"))
     }
 
     /// Lists bonded/paired devices, for the one-time "which phone is this"
@@ -324,14 +330,14 @@ impl BtControl {
             ));
         }
         if !device.is_connected().await.unwrap_or(false) {
-            device
-                .connect()
+            tokio::time::timeout(Duration::from_secs(15), device.connect())
                 .await
+                .map_err(|_| anyhow!("timed out connecting to {addr}"))?
                 .with_context(|| format!("failed to establish a Bluetooth link to {addr}"))?;
         }
-        device
-            .connect_profile(&CONTROL_UUID)
+        tokio::time::timeout(Duration::from_secs(12), device.connect_profile(&CONTROL_UUID))
             .await
+            .map_err(|_| anyhow!("failed to connect control profile (timed out)"))?
             .context("failed to connect control profile")?;
 
         // `connect_profile` returning does not guarantee BlueZ hands us the
@@ -356,6 +362,64 @@ impl BtControl {
         Ok(())
     }
 
+    /// Asks the phone's SDP server (L2CAP PSM 1) which RFCOMM channel(s) our
+    /// service UUID lives on -- the same lookup `sdptool search` does, but
+    /// without relying on BlueZ's cache. An empty list means the phone is
+    /// reachable but is NOT advertising the Voltless service (the app's
+    /// Bluetooth listener isn't running).
+    pub async fn find_rfcomm_channels(&self, addr: Address) -> Result<Vec<u8>> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let sa = bluer::l2cap::SocketAddr::new(addr, bluer::AddressType::BrEdr, 1);
+        let mut s = tokio::time::timeout(Duration::from_secs(8), bluer::l2cap::Stream::connect(sa))
+            .await
+            .map_err(|_| anyhow!("SDP connect timed out"))?
+            .context("SDP connect failed")?;
+
+        let mut data: Vec<u8> = Vec::new();
+        let mut cont: Vec<u8> = Vec::new();
+        for tid in 1u16..=8 {
+            // ServiceSearchAttributeRequest for our 128-bit UUID, asking for
+            // the ProtocolDescriptorList (attribute 0x0004) only.
+            let mut params: Vec<u8> = vec![0x35, 0x11, 0x1C];
+            params.extend_from_slice(CONTROL_UUID.as_bytes());
+            params.extend_from_slice(&[0x02, 0x00]); // max attribute bytes
+            params.extend_from_slice(&[0x35, 0x03, 0x09, 0x00, 0x04]);
+            params.push(cont.len() as u8);
+            params.extend_from_slice(&cont);
+            let mut pdu = vec![0x06];
+            pdu.extend_from_slice(&tid.to_be_bytes());
+            pdu.extend_from_slice(&(params.len() as u16).to_be_bytes());
+            pdu.extend_from_slice(&params);
+            s.write_all(&pdu).await?;
+
+            let mut buf = vec![0u8; 4096];
+            let n = tokio::time::timeout(Duration::from_secs(5), s.read(&mut buf))
+                .await
+                .map_err(|_| anyhow!("SDP reply timed out"))??;
+            buf.truncate(n);
+            if n < 7 || buf[0] != 0x07 {
+                return Err(anyhow!("unexpected SDP reply (pdu 0x{:02x}, {n} bytes)", buf.first().copied().unwrap_or(0)));
+            }
+            let list_len = u16::from_be_bytes([buf[5], buf[6]]) as usize;
+            let end = (7 + list_len).min(buf.len());
+            data.extend_from_slice(&buf[7..end]);
+            let cont_len = buf.get(end).copied().unwrap_or(0) as usize;
+            if cont_len == 0 {
+                break;
+            }
+            cont = buf[end + 1..(end + 1 + cont_len).min(buf.len())].to_vec();
+        }
+
+        // Within the record: UUID16 0x0003 (RFCOMM) followed by uint8 channel.
+        let mut channels = Vec::new();
+        for w in data.windows(5) {
+            if w[0] == 0x19 && w[1] == 0x00 && w[2] == 0x03 && w[3] == 0x08 && !channels.contains(&w[4]) {
+                channels.push(w[4]);
+            }
+        }
+        Ok(channels)
+    }
+
     /// Opens a raw RFCOMM socket straight to `addr` on `channel`, exactly
     /// like `rfcomm connect`. This needs no SDP record cached by BlueZ and
     /// no `connect_profile`, which is what fails ("failed to connect control
@@ -363,7 +427,7 @@ impl BtControl {
     /// caller must verify what answered with the Hello handshake.
     pub async fn connect_direct(&self, addr: Address, channel: u8) -> Result<RfcommStream> {
         let sa = bluer::rfcomm::SocketAddr::new(addr, channel);
-        tokio::time::timeout(Duration::from_secs(4), RfcommStream::connect(sa))
+        tokio::time::timeout(Duration::from_secs(5), RfcommStream::connect(sa))
             .await
             .map_err(|_| anyhow!("RFCOMM channel {channel} timed out"))?
             .with_context(|| format!("RFCOMM channel {channel} refused"))

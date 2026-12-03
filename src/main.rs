@@ -507,6 +507,9 @@ fn open_settings_dialog(parent: &ApplicationWindow, cmd_tx: mpsc::UnboundedSende
     forget_btn.set_child(Some(&forget_content));
     forget_btn.add_css_class("destructive-action");
 
+    let radios_btn = Button::with_label("Turn on Wi-Fi & Bluetooth");
+
+    box_.append(&radios_btn);
     box_.append(&reconnect_btn);
     box_.append(&forget_btn);
     settings_window.set_child(Some(&box_));
@@ -515,6 +518,12 @@ fn open_settings_dialog(parent: &ApplicationWindow, cmd_tx: mpsc::UnboundedSende
         let cmd_tx = cmd_tx.clone();
         reconnect_btn.connect_clicked(move |_| {
             let _ = cmd_tx.send(AppCommand::Reconnect);
+        });
+    }
+    {
+        let cmd_tx = cmd_tx.clone();
+        radios_btn.connect_clicked(move |_| {
+            let _ = cmd_tx.send(AppCommand::EnableRadios);
         });
     }
     {

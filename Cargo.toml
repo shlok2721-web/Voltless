@@ -12,7 +12,7 @@ glib = "0.20"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "fs", "sync", "time", "process"] }
 
 # BlueZ D-Bus bindings: adapter/device management + RFCOMM profile sockets.
-bluer = { version = "0.17", features = ["bluetoothd", "rfcomm"] }
+bluer = { version = "0.17", features = ["bluetoothd", "rfcomm", "l2cap"] }
 
 # Secret Service (GNOME Keyring) client, pure Rust, no libsecret FFI needed.
 secret-service = { version = "4", features = ["rt-tokio-crypto-rust"] }
