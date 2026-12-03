@@ -122,7 +122,14 @@ class BtManager(private val ctx: Context, private val prefs: Prefs, private val 
         val addr = prefs.deviceAddress.value ?: return null
         if (!hasPermission()) return null
         return adapter?.bondedDevices?.firstOrNull { it.address.equals(addr, ignoreCase = true) }
+            // A manually entered address that isn't (or is no longer) in the bonded list: connect() reports the pairing problem.
+            ?: runCatching { adapter?.getRemoteDevice(addr.uppercase()) }.getOrNull()
     }
+
+    /** Name of the bonded device with this address, if any (used to label a manually entered address). */
+    fun nameOfBonded(addr: String): String? =
+        if (!hasPermission()) null
+        else adapter?.bondedDevices?.firstOrNull { it.address.equals(addr, ignoreCase = true) }?.name
 
     fun startListening() {
         if (serverJob?.isActive == true) return
@@ -132,24 +139,30 @@ class BtManager(private val ctx: Context, private val prefs: Prefs, private val 
                 if (!enabled.value) { listening.value = false; enabled.first { it } }
                 val ss = try {
                     adapter!!.listenUsingRfcommWithServiceRecord("Voltless", uuid)
-                } catch (e: IOException) { Log.w("Voltless", "listen failed: ${e.message}"); delay(2000); continue }
+                } catch (e: IOException) {
+                    Log.w("Voltless", "secure listen failed: ${e.message}; trying insecure")
+                    try { adapter!!.listenUsingInsecureRfcommWithServiceRecord("Voltless", uuid) }
+                    catch (e2: IOException) { Log.w("Voltless", "listen failed: ${e2.message}"); delay(2000); continue }
+                }
                 server = ss
                 listening.value = true
                 try {
                     while (isActive) {
                         val sock = ss.accept()
                         val dev = sock.remoteDevice
-                        val ok = dev.address.equals(prefs.deviceAddress.value, ignoreCase = true) &&
-                            dev.bondState == BluetoothDevice.BOND_BONDED
+                        // Pairing is the transport-level check; the Hello device-ID handshake below is the identity check.
+                        // So a differing address no longer rejects by itself (the stored one is corrected after the handshake).
+                        val ok = dev.bondState == BluetoothDevice.BOND_BONDED
                         if (!ok) { Log.w("Voltless", "rejected RFCOMM from unregistered device"); runCatching { sock.close() }; continue }
                         aclConnected.value = true
                         val ch = ControlChannel.forBluetooth(sock, dev, scope)
                         scope.launch {
                             try {
-                                // Same Hello/HelloAck identity exchange as over Wi-Fi (see Handshake).
-                                val peer = Handshake.server(ch, prefs.deviceId, prefs.peerId.value)
-                                if (peer == null) { Log.w("Voltless", "rejected Bluetooth peer: device id mismatch"); return@launch }
+                                // Either side may have dialled, so both say Hello at once (see Handshake.mutual). A bonded
+                                // laptop with a new ID replaces the remembered one.
+                                val peer = Handshake.mutual(ch, prefs.deviceId)
                                 prefs.rememberPeer(peer.id, peer.name, null)
+                                if (!dev.address.equals(prefs.deviceAddress.value, ignoreCase = true)) prefs.updateDeviceAddress(dev.address)
                                 onIncoming?.invoke(ch)
                             } catch (e: IOException) {
                                 Log.w("Voltless", "Bluetooth handshake failed: ${e.message}")
@@ -181,19 +194,21 @@ class BtManager(private val ctx: Context, private val prefs: Prefs, private val 
         var last: String? = null
         repeat(3) { attempt ->
             runCatching { adapter?.cancelDiscovery() }
-            val sock = device.createRfcommSocketToServiceRecord(uuid)
+            val sock = if (attempt == 1) device.createInsecureRfcommSocketToServiceRecord(uuid)
+                       else device.createRfcommSocketToServiceRecord(uuid)
             try {
                 ioCancellable(onCancel = { sock.close() }) { sock.connect() }
                 aclConnected.value = true
                 val ch = ControlChannel.forBluetooth(sock, device, scope)
                 try {
-                    val peer = Handshake.client(ch, prefs.deviceId, prefs.peerId.value)
+                    val peer = Handshake.mutual(ch, prefs.deviceId)
                     prefs.rememberPeer(peer.id, peer.name, null)
+                    if (!device.address.equals(prefs.deviceAddress.value, ignoreCase = true)) prefs.updateDeviceAddress(device.address)
                     return ch
                 } catch (e: Throwable) {
                     ch.close()
                     if (e is CancellationException) throw e
-                    throw UserError(e.message ?: "Bluetooth handshake with the laptop failed.")
+                    throw IOException(e.message ?: "Bluetooth handshake with the laptop failed.")
                 }
             } catch (e: IOException) {
                 last = e.message
@@ -202,5 +217,22 @@ class BtManager(private val ctx: Context, private val prefs: Prefs, private val 
             }
         }
         throw UserError("Could not reach ${device.name ?: "the laptop"} over Bluetooth (${last ?: "no response"}). Make sure Voltless is running on the laptop.")
+    }
+
+    /**
+     * Connects to the registered laptop, or - when none is registered (Wi-Fi-first setups never pick one) - to each
+     * bonded device that plausibly is the laptop, Voltless-advertising ones first, until one answers as Voltless.
+     */
+    suspend fun connectAny(): ControlChannel {
+        val list = buildList {
+            registeredDevice()?.let { add(it) }
+            bondedDevices().forEach { d -> if (none { it.address == d.address }) add(d) }
+        }
+        if (list.isEmpty()) throw UserError("No paired laptop found. Pair this phone with the laptop in Bluetooth settings.")
+        var last: Exception? = null
+        for (d in list) {
+            try { return connect(d) } catch (e: CancellationException) { throw e } catch (e: Exception) { last = e }
+        }
+        throw last ?: UserError("Could not reach the laptop over Bluetooth.")
     }
 }

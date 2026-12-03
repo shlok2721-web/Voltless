@@ -153,7 +153,10 @@ class TransferEngine(
      */
     private suspend fun obtainChannel(): ControlChannel {
         active?.let { if (!it.isClosed) return it }
-        val viaWifi = try {
+        // Radios first: Wi-Fi for the fast path (and the later transfer), Bluetooth as the wake-up channel.
+        Radios.ensureWifi(ctx)
+        val lan = Net.wifiClientAddress(ctx) != null || Net.hotspotAddress(ctx) != null
+        val viaWifi = if (!lan) null else try {
             wifi.connect()
         } catch (e: CancellationException) {
             throw e
@@ -162,9 +165,8 @@ class TransferEngine(
             null
         }
         val ch = viaWifi ?: run {
-            val device = bt.registeredDevice()
-                ?: throw UserError("Could not find your laptop on Wi-Fi, and no laptop is registered over Bluetooth. Join the same Wi-Fi network as the laptop, or choose it in Settings.")
-            bt.connect(device)
+            if (!bt.isEnabled) Radios.ensureBluetooth(ctx)
+            bt.connectAny()
         }
         active = ch
         scope.launch { handleIncoming(ch) }

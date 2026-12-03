@@ -55,4 +55,40 @@ object Handshake {
     } catch (_: IllegalArgumentException) {
         throw IOException("the laptop sent a malformed device id")
     }
+
+    /**
+     * Handshake for Bluetooth channels, where either side may have opened the socket. Both ends send Hello at once and
+     * answer the other's Hello with HelloAck, so it works no matter who dialled. Bonding already authenticated the
+     * link, so a laptop with a different persistent ID than the one remembered is adopted, never refused (the app was
+     * reinstalled or its data cleared). Mirrors `bluetooth_handshake` in the Linux daemon.
+     */
+    suspend fun mutual(ch: ControlChannel, selfId: String): PeerIdentity {
+        ch.send(ControlMsg.Hello(Wire.HANDSHAKE_SESSION, selfId, selfName, listOf("wifi", "bluetooth"), null))
+        val overall = System.currentTimeMillis() + TIMEOUT_MS
+        var limit = overall
+        var ack: PeerIdentity? = null
+        var hello: PeerIdentity? = null
+        while (!(ack != null && hello != null)) {
+            val left = limit - System.currentTimeMillis()
+            val msg = if (left <= 0) null else ch.idle.recvOrNull(left)
+            if (msg == null) {
+                if (ack != null || hello != null) break
+                throw IOException("timed out waiting for the laptop's HelloAck")
+            }
+            when (msg) {
+                is ControlMsg.Hello -> {
+                    val id = normalize(msg.deviceId)
+                    ch.send(ControlMsg.HelloAck(Wire.HANDSHAKE_SESSION, selfId, selfName, true, null))
+                    hello = PeerIdentity(id, msg.deviceName, msg.btAddress)
+                }
+                is ControlMsg.HelloAck -> {
+                    if (!msg.accepted) throw IOException("The laptop refused the connection")
+                    ack = PeerIdentity(normalize(msg.deviceId), msg.deviceName, msg.btAddress)
+                    limit = minOf(limit, System.currentTimeMillis() + 1_500)
+                }
+                else -> {}
+            }
+        }
+        return ack ?: hello ?: throw IOException("handshake produced no laptop identity")
+    }
 }

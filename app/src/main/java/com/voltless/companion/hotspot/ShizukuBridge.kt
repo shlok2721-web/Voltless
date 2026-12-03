@@ -50,7 +50,7 @@ object ShizukuBridge {
                 .daemon(false)
                 .processNameSuffix("voltless")
                 .tag("voltless-shell-service")
-                .version(1)
+                .version(2)
             val finished = AtomicBoolean(false)
             lateinit var connection: ServiceConnection
 

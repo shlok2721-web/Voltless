@@ -102,6 +102,12 @@ class Prefs(ctx: Context) {
         peerId.value = null; peerEndpoint.value = null
     }
 
+    /** Corrects the stored Bluetooth address of the already-verified laptop (keeps its persistent ID). */
+    fun updateDeviceAddress(address: String) {
+        sp.edit().putString("dev_addr", address).apply()
+        deviceAddress.value = address
+    }
+
     fun forgetDevice() {
         sp.edit().remove("dev_addr").remove("dev_name").remove("peer_id").remove("peer_ep").apply()
         deviceAddress.value = null; deviceName.value = null

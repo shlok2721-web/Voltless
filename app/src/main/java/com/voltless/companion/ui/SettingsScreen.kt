@@ -67,6 +67,8 @@ fun SettingsScreen(onBack: () -> Unit, onPickFolder: () -> Unit) {
     var ssid by remember { mutableStateOf(Core.prefs.manualSsid.value) }
     var pass by remember { mutableStateOf(Core.prefs.manualPass.value) }
     var hotspotMsg by remember { mutableStateOf<String?>(null) }
+    var macText by remember { mutableStateOf(Core.prefs.deviceAddress.value ?: "") }
+    var macError by remember { mutableStateOf<String?>(null) }
 
     Column(Modifier.fillMaxWidth()) {
         Row(Modifier.padding(horizontal = 8.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -83,6 +85,23 @@ fun SettingsScreen(onBack: () -> Unit, onPickFolder: () -> Unit) {
                     Button(onClick = { showPicker = true }) { Text(if (devAddr == null) "Choose laptop" else "Change") }
                     OutlinedButton(onClick = { ctx.startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }) { Text("Bluetooth settings") }
                 }
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    macText, { macText = it.uppercase(); macError = null },
+                    label = { Text("Laptop Bluetooth address") }, placeholder = { Text("AA:BB:CC:DD:EE:FF") },
+                    singleLine = true, isError = macError != null,
+                    supportingText = { Text(macError ?: "Enter it manually if the laptop isn't listed above (it must still be paired).") },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Button(onClick = {
+                    val a = macText.trim().uppercase()
+                    if (!Regex("([0-9A-F]{2}:){5}[0-9A-F]{2}").matches(a)) macError = "Expected format AA:BB:CC:DD:EE:FF"
+                    else {
+                        Core.prefs.registerDevice(a, Core.bt.nameOfBonded(a) ?: "Laptop")
+                        Core.startService(ctx)
+                        macError = null
+                    }
+                }) { Text("Use this address") }
                 if (devAddr != null || peerId != null) {
                     TextButton(onClick = { Core.prefs.forgetDevice() }) { Text("Forget this laptop", color = MaterialTheme.colorScheme.error) }
                 }

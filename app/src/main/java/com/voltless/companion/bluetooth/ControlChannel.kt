@@ -78,6 +78,14 @@ class ControlChannel(
             return r.getOrNull() ?: throw IOException("Control channel closed")
         }
 
+        /** Next message, or null if [timeoutMs] elapsed; throws IOException only if the channel closed. */
+        suspend fun recvOrNull(timeoutMs: Long): ControlMsg? {
+            var timedOut = true
+            val r = withTimeoutOrNull(timeoutMs) { queue.receiveCatching().also { timedOut = false } }
+            if (timedOut) return null
+            return r?.getOrNull() ?: throw IOException("Control channel closed")
+        }
+
         override fun close() {
             if (routeKey != null) routes.remove(routeKey)
         }
@@ -101,6 +109,7 @@ class ControlChannel(
     }
 
     private fun readLoop() {
+        var garbage = 0
         try {
             val line = ByteArrayOutputStream()
             val tmp = ByteArray(4096)
@@ -113,8 +122,12 @@ class ControlChannel(
                         if (line.size() > 0) {
                             val text = line.toString(Charsets.UTF_8.name())
                             line.reset()
-                            try { dispatch(ControlMsg.parse(text)) }
-                            catch (e: ProtocolException) { Log.w("Voltless", "ignored control line: ${e.message}") }
+                            try { dispatch(ControlMsg.parse(text)); garbage = 0 }
+                            catch (e: ProtocolException) {
+                                Log.w("Voltless", "ignored control line: ${e.message}")
+                                // Not JSON at all twice in a row: some other service is on this channel.
+                                if (!text.trimStart().startsWith("{") && ++garbage >= 2) throw IOException("not a Voltless channel")
+                            }
                         }
                     } else {
                         line.write(b.toInt())

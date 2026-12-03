@@ -10,4 +10,7 @@ interface ICommandService {
 
     /** 0 = disabled, 1 = enabled, -1 = unknown. */
     int getHotspotState();
+
+    /** Runs one of a small allow-list of radio commands (`svc wifi|bluetooth enable`). Returns "OK: ..." or "FAILED: ...". */
+    String exec(String command);
 }

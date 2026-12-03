@@ -87,8 +87,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun onSendClicked() {
-        if (Core.prefs.deviceAddress.value == null) {
-            toast("Choose your laptop first.")
+        if (!Core.prefs.hasPeer() && Core.bt.bondedDevices().isEmpty()) {
+            toast("Pair this phone with your laptop (Bluetooth) or join the same Wi-Fi first.")
             showSettings = true
             return
         }
@@ -100,8 +100,8 @@ class MainActivity : ComponentActivity() {
         val uri = IntentCompat.getParcelableExtra(i, Intent.EXTRA_STREAM, Uri::class.java)
         i.action = Intent.ACTION_MAIN
         if (uri == null) { toast("Nothing to send."); return }
-        if (Core.prefs.deviceAddress.value == null) {
-            toast("Choose your laptop first.")
+        if (!Core.prefs.hasPeer() && Core.bt.bondedDevices().isEmpty()) {
+            toast("Pair this phone with your laptop (Bluetooth) or join the same Wi-Fi first.")
             showSettings = true
             return
         }
