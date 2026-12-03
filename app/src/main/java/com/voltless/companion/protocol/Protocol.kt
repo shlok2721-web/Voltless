@@ -57,6 +57,9 @@ sealed class ControlMsg {
         val endpoint: Endpoint,
     ) : ControlMsg()
 
+    /** Android -> Linux: sent the instant we start switching the hotspot on, so the laptop starts scanning at once. */
+    class HotspotStarting(override val sessionId: String) : ControlMsg()
+
     /** Android -> Linux: "I want to push a file to you." [endpoint] is only a hint: our own address on a network we are attached to. */
     class ReceiveRequest(
         override val sessionId: String,
@@ -108,6 +111,7 @@ sealed class ControlMsg {
                 .put("session_id", sessionId).put("device_id", deviceId).put("device_name", deviceName)
                 .put("accepted", accepted)
                 .also { if (btAddress != null) it.put("bt_address", btAddress) }
+            is HotspotStarting -> "HotspotStarting" to JSONObject().put("session_id", sessionId)
             is Accept -> "Accept" to JSONObject().put("session_id", sessionId)
             is Reject -> "Reject" to JSONObject().put("session_id", sessionId).put("reason", reason)
             is HotspotInfo -> "HotspotInfo" to JSONObject()
@@ -150,6 +154,7 @@ sealed class ControlMsg {
                         sid, b.getString("device_id"), b.getString("device_name"),
                         b.getBoolean("accepted"), optString(b, "bt_address"),
                     )
+                    "HotspotStarting" -> HotspotStarting(sid)
                     "Accept" -> Accept(sid)
                     "Reject" -> Reject(sid, b.getString("reason"))
                     "HotspotInfo" -> HotspotInfo(

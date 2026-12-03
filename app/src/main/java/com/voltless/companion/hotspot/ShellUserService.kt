@@ -23,7 +23,7 @@ class ShellUserService : ICommandService.Stub() {
     override fun getHotspotState(): Int = readHotspotState()
 
     override fun exec(command: String): String {
-        val allowed = setOf("svc wifi enable", "svc bluetooth enable")
+        val allowed = setOf("svc bluetooth enable")
         if (command !in allowed) return "FAILED: command not allowed"
         return try { "OK: " + runCommand(*(listOf("/system/bin/svc") + command.split(" ").drop(1)).toTypedArray()).trim() } catch (e: Throwable) { "FAILED: ${e.message}" }
     }

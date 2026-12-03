@@ -153,8 +153,7 @@ class TransferEngine(
      */
     private suspend fun obtainChannel(): ControlChannel {
         active?.let { if (!it.isClosed) return it }
-        // Radios first: Wi-Fi for the fast path (and the later transfer), Bluetooth as the wake-up channel.
-        Radios.ensureWifi(ctx)
+        // The phone never switches Wi-Fi on: it is the hotspot side. Wi-Fi is only tried if a LAN is already there.
         val lan = Net.wifiClientAddress(ctx) != null || Net.hotspotAddress(ctx) != null
         val viaWifi = if (!lan) null else try {
             wifi.connect()
@@ -220,6 +219,7 @@ class TransferEngine(
                 try { val l = hotspot.ensureActive(); lease = l; access = l.access } catch (_: UserError) {}
             } else if (wifiIp == null) {
                 set(Phase.STARTING_HOTSPOT, true, m.name, m.size, "Starting hotspot…")
+                runCatching { ctl.send(ControlMsg.HotspotStarting(s.id)) } // laptop starts scanning now
                 val l = hotspot.ensureActive()
                 lease = l; access = l.access; hint = l.access.ip
             }
@@ -243,6 +243,7 @@ class TransferEngine(
             if (reply is ControlMsg.Reject && reply.reason == Wire.REJECT_HOTSPOT_REQUIRED && access == null) {
                 // The laptop isn't on our shared network: start (or reuse) the hotspot and resend with credentials.
                 set(Phase.STARTING_HOTSPOT, true, m.name, m.size, "Starting hotspot…")
+                runCatching { ctl.send(ControlMsg.HotspotStarting(s.id)) }
                 val l = hotspot.ensureActive()
                 lease = l; access = l.access; hint = l.access.ip
                 s.check()
@@ -363,6 +364,7 @@ class TransferEngine(
                 }
                 if (conn == null) {
                     set(Phase.STARTING_HOTSPOT, false, safe, offer.size, "Starting hotspot…")
+                    runCatching { chan.send(ControlMsg.HotspotStarting(offer.sessionId)) } // laptop starts scanning now
                     val l = hotspot.ensureActive()
                     lease = l
                     s.check()
