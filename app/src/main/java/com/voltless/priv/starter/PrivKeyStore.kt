@@ -6,10 +6,13 @@ import android.security.keystore.KeyProperties
 import android.util.Base64
 import java.security.KeyPairGenerator
 import java.security.KeyStore
+import java.security.cert.X509Certificate
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
+
+data class AdbIdentity(val keyPair: java.security.KeyPair, val certificate: X509Certificate)
 
 /**
  * Stores the adb key pair used for wireless-debugging pairing/connect. The RSA private key
@@ -25,6 +28,7 @@ object PrivKeyStore {
     private const val KEY_PRIVATE = "adb_private_key"
     private const val KEY_PUBLIC = "adb_public_key"
     private const val KEY_IV = "adb_key_iv"
+    private const val KEY_CERT = "adb_certificate" // not secret, stored alongside in plain base64
 
     private fun wrapKey(): SecretKey {
         val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
@@ -39,30 +43,37 @@ object PrivKeyStore {
         return gen.generateKey()
     }
 
-    /** Generates a fresh 2048-bit RSA key pair and stores it, replacing any previous one. */
-    fun generateAndStore(context: Context): java.security.KeyPair {
+    /**
+     * Generates a fresh 2048-bit RSA key pair plus the self-signed certificate
+     * AbsAdbConnectionManager needs (see CertGenerator), and stores both, replacing any previous
+     * identity — which means a device paired under the old identity will need to be re-paired.
+     */
+    fun generateAndStore(context: Context): AdbIdentity {
         val pair = KeyPairGenerator.getInstance("RSA").apply { initialize(2048) }.generateKeyPair()
-        store(context, pair)
-        return pair
+        val certificate = CertGenerator.selfSigned(pair)
+        store(context, pair, certificate)
+        return AdbIdentity(pair, certificate)
     }
 
-    fun store(context: Context, pair: java.security.KeyPair) {
+    fun store(context: Context, pair: java.security.KeyPair, certificate: X509Certificate) {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.ENCRYPT_MODE, wrapKey()) }
         val privateCt = cipher.doFinal(pair.private.encoded)
         val iv = cipher.iv
-        // Public key doesn't need secrecy, but keep it alongside for convenience.
+        // Public key and certificate don't need secrecy, kept alongside for convenience.
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .putString(KEY_PRIVATE, Base64.encodeToString(privateCt, Base64.NO_WRAP))
             .putString(KEY_IV, Base64.encodeToString(iv, Base64.NO_WRAP))
             .putString(KEY_PUBLIC, Base64.encodeToString(pair.public.encoded, Base64.NO_WRAP))
+            .putString(KEY_CERT, Base64.encodeToString(certificate.encoded, Base64.NO_WRAP))
             .apply()
     }
 
-    fun load(context: Context): java.security.KeyPair? {
+    fun load(context: Context): AdbIdentity? {
         val sp = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val privB64 = sp.getString(KEY_PRIVATE, null) ?: return null
         val ivB64 = sp.getString(KEY_IV, null) ?: return null
         val pubB64 = sp.getString(KEY_PUBLIC, null) ?: return null
+        val certB64 = sp.getString(KEY_CERT, null) ?: return null
         return try {
             val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply {
                 init(Cipher.DECRYPT_MODE, wrapKey(), GCMParameterSpec(128, Base64.decode(ivB64, Base64.NO_WRAP)))
@@ -72,7 +83,10 @@ object PrivKeyStore {
             val factory = java.security.KeyFactory.getInstance("RSA")
             val private = factory.generatePrivate(java.security.spec.PKCS8EncodedKeySpec(privBytes))
             val public = factory.generatePublic(java.security.spec.X509EncodedKeySpec(pubBytes))
-            java.security.KeyPair(public, private)
+            val certBytes = Base64.decode(certB64, Base64.NO_WRAP)
+            val certificate = java.security.cert.CertificateFactory.getInstance("X.509")
+                .generateCertificate(certBytes.inputStream()) as X509Certificate
+            AdbIdentity(java.security.KeyPair(public, private), certificate)
         } catch (_: Throwable) {
             null
         }

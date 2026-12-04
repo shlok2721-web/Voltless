@@ -1,6 +1,5 @@
 package com.voltless.priv.starter
 
-import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -12,6 +11,7 @@ import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.os.Build
 import androidx.core.app.NotificationCompat
+import io.github.muntashirakon.adb.AdbStream
 import kotlinx.coroutines.suspendCancellableCoroutine
 import java.net.InetAddress
 import kotlin.coroutines.resume
@@ -23,18 +23,17 @@ import kotlin.coroutines.resumeWithException
  * via a notification text field, pairs, connects, and runs the same app_process command
  * RootStarter uses — all over the adb protocol instead of `su`.
  *
- * IMPORTANT — library API not verified in this environment: the actual wire protocol (TLS pairing
- * handshake, adb auth challenge/signing, stream framing) is NOT reimplemented here by hand; that
- * would be a large, security-sensitive undertaking in its own right. This class is written
- * against the public API shape of `io.github.muntashirakon:libadb-android` (an actively
- * maintained libadb fork; see the dependency added in app/build.gradle.kts), specifically its
- * `AdbPairingClient` and `AdbConnectionManager`/`AdbStream` classes. I could not reach the
- * library's docs or Javadoc to confirm exact method and constructor names/signatures from this
- * sandbox, so every call into that library below is marked "CHECK:" — please confirm each one
- * against the version you pin before relying on this path, most easily by opening the library's
- * sources in Android Studio and letting autocomplete/compiler errors guide small renames. The
- * surrounding structure (discovery, notification, key storage, command string) should not need to
- * change.
+ * The wire protocol itself (TLS pairing handshake, adb auth challenge/signing, stream framing) is
+ * not reimplemented here by hand — that would be a large, security-sensitive undertaking in its
+ * own right — but delegated to `com.github.MuntashirAkon:libadb-android:1.0.1` (via JitPack; see
+ * settings.gradle.kts / app/build.gradle.kts), used the way its own README and issue tracker
+ * document: a concrete `AbsAdbConnectionManager` (see VoltlessAdbConnectionManager) exposes
+ * `pair(host, port, pairingCode)`, `connect(host, port)` and `openStream("shell:")`, the last
+ * returning an `AdbStream` you read/write via `openInputStream()`/`openOutputStream()`. The
+ * `io.github.muntashirakon.adb` package name and `AdbStream` import above are the one piece I
+ * could not double-check against the exact 1.0.1 tag's source layout — if that import doesn't
+ * resolve, Android Studio's "add import" on `AdbStream`/`AbsAdbConnectionManager` will find the
+ * right package in two clicks.
  */
 class AdbPairingStarter(private val context: Context) {
 
@@ -62,23 +61,22 @@ class AdbPairingStarter(private val context: Context) {
                 ?: return fail("No pairing code entered.")
 
             onStep?.invoke(Step.Pairing)
-            val keyPair = PrivKeyStore.load(context) ?: PrivKeyStore.generateAndStore(context)
-            val paired = pair(pairingTarget, code, keyPair)
+            // A fresh identity each first-time pairing is simplest and matches how adb normally
+            // behaves (a new key per "adb pair"); PrivKeyStore.load() is still what every later
+            // reconnect() uses, so this identity is what gets re-used until the user re-pairs.
+            val identity = PrivKeyStore.generateAndStore(context)
+            VoltlessAdbConnectionManager.reset()
+            val manager = VoltlessAdbConnectionManager.getInstance(identity)
+
+            val paired = manager.pair(pairingTarget.host.hostAddress, pairingTarget.port, code)
             if (!paired) return fail("Pairing was rejected. Check the code and try again.")
 
             val connectTarget = discover(SERVICE_TYPE_CONNECT).also { onStep?.invoke(Step.DiscoveringConnectService) }
             onStep?.invoke(Step.Connecting)
-            val session = connect(connectTarget, keyPair) ?: return fail("Could not open an adb shell session.")
+            manager.connect(connectTarget.host.hostAddress, connectTarget.port)
 
             onStep?.invoke(Step.StartingServer)
-            val apkPath = context.applicationInfo.sourceDir
-            val applicationId = context.packageName
-            val mainClass = "com.voltless.priv.server.PrivServerMain"
-            val command = "nohup app_process -Djava.class.path=$apkPath /system/bin " +
-                "--nice-name=voltless_priv $mainClass $applicationId $token > /dev/null 2>&1 &"
-            val ran = session.runShellCommand(command) // CHECK: method name/signature on AdbStream/AdbConnection
-            session.close()
-
+            val ran = runServerCommand(manager, token)
             if (!ran) return fail("The device accepted the connection but the server command failed to run.")
             onStep?.invoke(Step.Done)
             true
@@ -87,25 +85,39 @@ class AdbPairingStarter(private val context: Context) {
         }
     }
 
-    /** Reconnect using a previously stored key — no pairing code needed, just like adb normally works. */
+    /** Reconnect using a previously stored identity — no pairing code needed, just like adb normally works. */
     suspend fun reconnect(token: String): Boolean {
-        val keyPair = PrivKeyStore.load(context) ?: return false
+        val identity = PrivKeyStore.load(context) ?: return false
         return try {
+            val manager = VoltlessAdbConnectionManager.getInstance(identity)
             val connectTarget = discover(SERVICE_TYPE_CONNECT).also { onStep?.invoke(Step.DiscoveringConnectService) }
             onStep?.invoke(Step.Connecting)
-            val session = connect(connectTarget, keyPair) ?: return false
+            manager.connect(connectTarget.host.hostAddress, connectTarget.port)
+
             onStep?.invoke(Step.StartingServer)
-            val apkPath = context.applicationInfo.sourceDir
-            val applicationId = context.packageName
-            val mainClass = "com.voltless.priv.server.PrivServerMain"
-            val command = "nohup app_process -Djava.class.path=$apkPath /system/bin " +
-                "--nice-name=voltless_priv $mainClass $applicationId $token > /dev/null 2>&1 &"
-            val ran = session.runShellCommand(command)
-            session.close()
+            val ran = runServerCommand(manager, token)
             if (ran) onStep?.invoke(Step.Done)
             ran
         } catch (e: Throwable) {
             fail(e.message ?: e.javaClass.simpleName); false
+        }
+    }
+
+    private fun runServerCommand(manager: VoltlessAdbConnectionManager, token: String): Boolean {
+        val apkPath = context.applicationInfo.sourceDir
+        val applicationId = context.packageName
+        val mainClass = "com.voltless.priv.server.PrivServerMain"
+        val command = "nohup app_process -Djava.class.path=$apkPath /system/bin " +
+            "--nice-name=voltless_priv $mainClass $applicationId $token > /dev/null 2>&1 &\n"
+        val stream: AdbStream = manager.openStream("shell:$command")
+        // The command is already embedded in the shell: service string above (adb's usual
+        // non-interactive form, "shell:<command>"), so nothing more needs writing — just confirm
+        // the stream opened, then let it close; the spawned process keeps running via nohup/&.
+        return try {
+            stream.close()
+            true
+        } catch (_: Throwable) {
+            false
         }
     }
 
@@ -143,42 +155,6 @@ class AdbPairingStarter(private val context: Context) {
             cont.invokeOnCancellation { runCatching { nsd.stopServiceDiscovery(listener) } }
         }
 
-    // ---- pairing + connect (adb wire protocol) — see class doc: verify against the pinned library ----
-
-    private fun pair(target: DiscoveredService, code: String, keyPair: java.security.KeyPair): Boolean {
-        // CHECK: constructor/args and method name against io.github.muntashirakon:libadb-android.
-        // Expected shape, approximately:
-        //   val client = AdbPairingClient(target.host.hostAddress, target.port, code, keyPair)
-        //   return client.start() // returns boolean or throws
-        throw NotImplementedError(
-            "Wire up AdbPairingClient from the pinned libadb-android version here; see the " +
-                "CHECK comments above start() and the class doc for what's expected."
-        )
-    }
-
-    private fun connect(target: DiscoveredService, keyPair: java.security.KeyPair): AdbShellSession? {
-        // CHECK: against AdbConnectionManager / AdbConnection / AdbStream in the pinned library.
-        // Expected shape, approximately:
-        //   val connection = AdbConnectionManager.getInstance(context).also { it.setKeyPair(keyPair) }
-        //   val stream = connection.connect(target.host.hostAddress, target.port).openShell()
-        //   return AdbShellSession(stream)
-        throw NotImplementedError(
-            "Wire up AdbConnectionManager from the pinned libadb-android version here; see the " +
-                "CHECK comments above connect() and the class doc for what's expected."
-        )
-    }
-
-    /** Thin wrapper so the rest of this class doesn't depend on the library's exact stream type. */
-    private class AdbShellSession(private val underlying: Any) {
-        fun runShellCommand(command: String): Boolean {
-            // CHECK: replace with e.g. (underlying as AdbStream).write((command + "\n").toByteArray())
-            throw NotImplementedError("Implement command execution over the library's shell stream type.")
-        }
-        fun close() {
-            // CHECK: replace with the library's stream/connection close call.
-        }
-    }
-
     // ---- pairing-code entry via a notification RemoteInput, since there is no foreground UI here ----
 
     private suspend fun awaitPairingCodeFromNotification(): String? = suspendCancellableCoroutine { cont ->
@@ -196,7 +172,6 @@ class AdbPairingStarter(private val context: Context) {
                 if (cont.isActive) cont.resume(code?.trim())
             }
         }
-        val filter = Intent(ACTION_PAIRING_CODE_ENTERED)
         if (Build.VERSION.SDK_INT >= 33) {
             context.registerReceiver(receiver, android.content.IntentFilter(ACTION_PAIRING_CODE_ENTERED), Context.RECEIVER_NOT_EXPORTED)
         } else {

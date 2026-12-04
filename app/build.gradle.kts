@@ -61,11 +61,13 @@ dependencies {
 
     implementation(project(":priv-api"))
 
-    // Wireless-debugging (adb) client used by com.voltless.priv.starter.AdbPairingStarter to pair
-    // with and connect to the device's own Developer options > Wireless debugging over mDNS.
-    // CHECK: this groupId:artifactId:version has NOT been verified against Maven Central from
-    // this environment (no general internet access here) — confirm it resolves and that the
-    // AdbPairingClient / AdbConnectionManager API shape in AdbPairingStarter.kt's "CHECK:"
-    // comments matches the version you actually pin before relying on it.
-    implementation("io.github.muntashirakon:libadb-android:2.1.0")
+    // Wireless-debugging (adb) client used by com.voltless.priv.starter to pair with and connect
+    // to the device's own Developer options > Wireless debugging over mDNS. Published via
+    // JitPack (see settings.gradle.kts), confirmed against the library's own README/issue
+    // tracker as of writing — but check github.com/MuntashirAkon/libadb-android for a newer tag
+    // before building, since this was pinned without being able to browse its releases page.
+    implementation("com.github.MuntashirAkon:libadb-android:1.0.1")
+    // Portable (non-hidden-API) sun.security.x509 classes, used only to mint the self-signed
+    // client certificate VoltlessAdbConnectionManager presents during the adb TLS handshake.
+    implementation("com.github.MuntashirAkon:sun-security-android:1.1")
 }

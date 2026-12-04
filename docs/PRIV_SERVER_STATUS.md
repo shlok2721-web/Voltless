@@ -38,25 +38,37 @@ optional fast path, but is inert on a non-rooted device and not the thing to deb
   + receivers + activities added, `priv-api` module included, adb client dependency added (see
   below).
 
-## Needs your attention before this runs
-**`AdbPairingStarter.pair()` / `.connect()` / `AdbShellSession` are stubs that throw
-`NotImplementedError`.** The pairing/connect/auth wire protocol itself is not reimplemented by
-hand here — that's a real, security-sensitive protocol in its own right, and the plan all along
-was to lean on an existing library rather than rewrite it (same reasoning as forking vs.
-rewriting Shizuku). The code is written against the public API shape of
-`io.github.muntashirakon:libadb-android` (`AdbPairingClient`, `AdbConnectionManager`), with
-`// CHECK:` comments at every call into it, because I don't have general internet access in this
-sandbox to confirm the library's exact method names/signatures or even that `2.1.0` is a real,
-current version. To finish this part:
-1. Confirm the dependency in `app/build.gradle.kts` resolves, and check the current version.
-2. Open `AdbPairingStarter.kt` in Android Studio; each `CHECK:` comment says what's expected —
-   autocomplete/compiler errors should get you to the real method names quickly.
-3. Replace the three `NotImplementedError` throws with real calls. `AdbShellSession` is a thin
-   wrapper by design, specifically so this is a small, contained edit.
+## Fixed since the first build attempt
+The first pass pinned a guessed, non-existent Maven coordinate (`io.github.muntashirakon:...:2.1.0`),
+which is why CI failed at `:app:checkReleaseDuplicateClasses` unable to resolve it. Looked this up
+properly this time (web search, not memory): the library is **`com.github.MuntashirAkon:libadb-android:1.0.1`**,
+published via **JitPack**, not Maven Central — `settings.gradle.kts` now adds the JitPack repository,
+and `app/build.gradle.kts` pins the corrected coordinate plus `com.github.MuntashirAkon:sun-security-android:1.1`
+(needed to mint the self-signed certificate the library requires — see below).
 
-Nothing else in the app depends on the exact shape of that library — everything above and below
-it (discovery, the pairing notification, key storage, the command string, the binder handoff)
-should not need to change.
+`AdbPairingStarter.kt`'s pairing/connect/shell calls are now written against the library's actual,
+documented API (its README and issue tracker), not a guess:
+- `VoltlessAdbConnectionManager` — a concrete `AbsAdbConnectionManager` subclass backed by
+  whatever `PrivKeyStore` currently holds (the library requires you to supply your own key +
+  certificate rather than generating one internally).
+- `CertGenerator` — mints the self-signed certificate via the exact `sun.security.x509` recipe
+  the library's own README shows.
+- `manager.pair(host, port, code)`, `manager.connect(host, port)`, and
+  `manager.openStream("shell:<command>")` (adb's own non-interactive one-shot form — the service
+  string itself carries the command, so no separate "write to the stream" step is needed; a plain
+  `openStream("shell:")` with no command would instead open an interactive shell).
+
+**One thing I still could not verify:** the exact Java package the library's classes live in
+(`import io.github.muntashirakon.adb.AdbStream` at the top of `AdbPairingStarter.kt`, and the
+`AbsAdbConnectionManager` import in `VoltlessAdbConnectionManager.kt`) — I confirmed the class and
+method *names* from the library's docs, but not its package layout for the exact `1.0.1` tag.
+If those imports don't resolve, Android Studio's "add import" on the red `AdbStream` /
+`AbsAdbConnectionManager` references will find the right package in a couple of clicks — this is a
+much smaller gap than the stubs the first draft had.
+
+Also worth a quick check before you build: confirm `1.0.1` is still the latest tag at
+`github.com/MuntashirAkon/libadb-android` — it's what every source I could find referenced, but I
+couldn't browse its releases page directly to confirm nothing newer has shipped since.
 
 ## Test matrix from the handoff doc (unchanged)
 Android 11, 13, 14+; rooted and unrooted; reboot behaviour; wireless debugging off. On your
