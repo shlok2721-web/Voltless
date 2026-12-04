@@ -73,11 +73,14 @@
             android:multiprocess="false" />
 
         <!-- Receives the one-time binder handoff broadcast from our own privileged server
-             process. Not exported; PrivServerReceiver also checks a per-setup-run token. -->
+             process (uid 2000 shell or 0 root). Must be exported: ActivityManager rejects a
+             broadcast to a non-exported receiver from any foreign uid other than root/system, so
+             with exported="false" the shell-uid server's handoff is silently dropped. The real
+             guard is the random one-shot per-run token that PrivServerReceiver checks. -->
         <receiver
             android:name="com.voltless.priv.PrivServerReceiver"
             android:enabled="true"
-            android:exported="false" />
+            android:exported="true" />
 
         <receiver
             android:name="com.voltless.priv.BootReceiver"

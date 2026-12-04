@@ -5,11 +5,10 @@ import android.content.Context
 import android.content.Intent
 
 /**
- * Declared in the manifest with exported="false" — defence in depth on top of the token check
- * below, which is the real guard: only a process that was just launched by our own Starter knows
- * the current token (PrivHost.currentToken), so a forged broadcast from another app is ignored
- * even though delivery of an explicit broadcast from a shell/root sender isn't blocked by
- * exported="false" the way it would be from another regular app.
+ * Declared exported="true" in the manifest because the sender is the shell-uid (2000) server, and
+ * the system blocks broadcasts to non-exported receivers from every uid except root/system. The
+ * token check below is therefore the real (and only) guard: just a process launched with the
+ * current one-shot token (PrivHost.currentToken) can hand off a binder; anything else is dropped.
  */
 class PrivServerReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
