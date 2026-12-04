@@ -59,7 +59,13 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
 
-    // Same Shizuku integration as the ConnectTimer project.
-    implementation("dev.rikka.shizuku:api:13.1.5")
-    implementation("dev.rikka.shizuku:provider:13.1.5")
+    implementation(project(":priv-api"))
+
+    // Wireless-debugging (adb) client used by com.voltless.priv.starter.AdbPairingStarter to pair
+    // with and connect to the device's own Developer options > Wireless debugging over mDNS.
+    // CHECK: this groupId:artifactId:version has NOT been verified against Maven Central from
+    // this environment (no general internet access here) — confirm it resolves and that the
+    // AdbPairingClient / AdbConnectionManager API shape in AdbPairingStarter.kt's "CHECK:"
+    // comments matches the version you actually pin before relying on it.
+    implementation("io.github.muntashirakon:libadb-android:2.1.0")
 }

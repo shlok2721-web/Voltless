@@ -135,9 +135,9 @@ fun SettingsScreen(onBack: () -> Unit, onPickFolder: () -> Unit) {
             VCard {
                 Text("Method", style = MaterialTheme.typography.bodyLarge)
                 listOf(
-                    Triple(HotspotMethod.AUTO, "Automatic", "Shizuku when available, otherwise local-only"),
-                    Triple(HotspotMethod.SHIZUKU, "Shizuku hotspot", "Same method as ConnectTimer; uses your normal hotspot settings"),
-                    Triple(HotspotMethod.LOCAL_ONLY, "Local-only hotspot", "No Shizuku needed; temporary private network, no internet sharing"),
+                    Triple(HotspotMethod.AUTO, "Automatic", "Privileged access when available, otherwise local-only"),
+                    Triple(HotspotMethod.SHIZUKU, "Full hotspot", "Same method as ConnectTimer; uses your normal hotspot settings"),
+                    Triple(HotspotMethod.LOCAL_ONLY, "Local-only hotspot", "No privileged access needed; temporary private network, no internet sharing"),
                 ).forEach { (m, title, sub) ->
                     Row(Modifier.fillMaxWidth().clickable { Core.prefs.setHotspotMethod(m) }.padding(vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
                         RadioButton(selected = method == m, onClick = { Core.prefs.setHotspotMethod(m) })
@@ -146,16 +146,20 @@ fun SettingsScreen(onBack: () -> Unit, onPickFolder: () -> Unit) {
                 }
                 HorizontalDivider(Modifier.padding(vertical = 8.dp), color = MaterialTheme.colorScheme.outlineVariant)
                 SettingRow(
-                    "Shizuku",
+                    "Privileged access",
                     when (shizuku) {
                         ShizukuStatus.READY -> "Running and authorised"
-                        ShizukuStatus.NEEDS_PERMISSION -> "Running — permission needed"
-                        ShizukuStatus.NOT_RUNNING -> "Not running — start it from the Shizuku app"
+                        ShizukuStatus.NEEDS_PERMISSION -> "Set up before — not attached right now"
+                        ShizukuStatus.NOT_RUNNING -> "Not set up yet"
                     },
                 ) {
-                    if (shizuku == ShizukuStatus.NEEDS_PERMISSION) Button(onClick = { ShizukuBridge.requestPermission() }) { Text("Grant") }
+                    if (shizuku != ShizukuStatus.READY) Button(onClick = { ShizukuBridge.requestPermission() }) { Text("Setup") }
                     else TextButton(onClick = { ShizukuBridge.refresh() }) { Text("Check") }
                 }
+                val ctxForPriv = androidx.compose.ui.platform.LocalContext.current
+                TextButton(onClick = {
+                    ctxForPriv.startActivity(android.content.Intent(ctxForPriv, com.voltless.priv.ui.PrivSetupActivity::class.java))
+                }) { Text("Manage privileged access & granted apps") }
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 SettingRow("Reuse existing Wi-Fi", "If both devices are already on the same network, skip the hotspot.") {
                     Switch(checked = reuse, onCheckedChange = { Core.prefs.setReuseWifi(it) })

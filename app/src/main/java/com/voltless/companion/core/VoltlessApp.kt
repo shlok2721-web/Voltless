@@ -36,7 +36,7 @@ object Core {
         engine = TransferEngine(app, prefs, bt, wifi, hotspot, notifier, scope)
         bt.onIncoming = { engine.handleIncoming(it) }
         wifi.onIncoming = { engine.handleIncoming(it) }
-        ShizukuBridge.init()
+        ShizukuBridge.init(app)
     }
 
     fun startService(ctx: Context) {

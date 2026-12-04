@@ -27,6 +27,9 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
 
+    <!-- Re-elevate on boot when the privileged server's last run used root -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+
     <uses-feature android:name="android.hardware.bluetooth" android:required="true" />
 
     <application
@@ -59,12 +62,45 @@
             android:exported="false"
             android:foregroundServiceType="connectedDevice" />
 
+        <!-- Gateway other apps call into to request a restricted handle to the privileged
+             server. Exported on purpose: see com.voltless.priv.PrivProvider. Every call is
+             re-checked against AccessStore regardless of what's exposed here. -->
         <provider
-            android:name="rikka.shizuku.ShizukuProvider"
-            android:authorities="${applicationId}.shizuku"
+            android:name="com.voltless.priv.PrivProvider"
+            android:authorities="${applicationId}.priv"
             android:enabled="true"
             android:exported="true"
-            android:multiprocess="false"
-            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
+            android:multiprocess="false" />
+
+        <!-- Receives the one-time binder handoff broadcast from our own privileged server
+             process. Not exported; PrivServerReceiver also checks a per-setup-run token. -->
+        <receiver
+            android:name="com.voltless.priv.PrivServerReceiver"
+            android:enabled="true"
+            android:exported="false" />
+
+        <receiver
+            android:name="com.voltless.priv.BootReceiver"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>
+
+        <activity
+            android:name="com.voltless.priv.ui.PrivSetupActivity"
+            android:exported="false"
+            android:label="Privilege setup" />
+
+        <!-- Shown over whatever the user is doing when another app's first privileged call
+             comes in; launched from PrivProvider, which runs on the calling app's Binder
+             thread, so this must stay exported="false". -->
+        <activity
+            android:name="com.voltless.priv.ui.ConsentActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:theme="@style/Theme.Voltless"
+            android:label="Privileged access request" />
     </application>
 </manifest>

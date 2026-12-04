@@ -16,3 +16,4 @@ dependencyResolutionManagement {
 
 rootProject.name = "Voltless"
 include(":app")
+include(":priv-api")

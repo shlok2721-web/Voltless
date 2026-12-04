@@ -64,7 +64,7 @@ class HotspotManager(private val ctx: Context, private val prefs: Prefs, @Suppre
         val method = prefs.hotspotMethod.value
         val shizuku = ShizukuBridge.isReady()
         val use = when (method) {
-            HotspotMethod.SHIZUKU -> if (shizuku) Used.SHIZUKU else throw UserError("Shizuku is not running or Voltless is not authorised. Start Shizuku or choose another hotspot method in Settings.")
+            HotspotMethod.SHIZUKU -> if (shizuku) Used.SHIZUKU else throw UserError("Privileged access is not set up. Run Setup in Settings, or choose another hotspot method.")
             HotspotMethod.LOCAL_ONLY -> Used.LOCAL_ONLY
             HotspotMethod.AUTO -> if (shizuku) Used.SHIZUKU else Used.LOCAL_ONLY
         }

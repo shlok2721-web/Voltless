@@ -1,6 +1,8 @@
-package com.voltless.companion.hotspot
+package com.voltless.priv.server
 
 import android.content.Context
+import android.os.Binder
+import android.os.Parcel
 import java.io.ByteArrayOutputStream
 import android.os.Handler
 import android.os.HandlerThread
@@ -9,23 +11,78 @@ import java.lang.reflect.Proxy
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
 import java.util.concurrent.TimeUnit
+import com.voltless.priv.IPrivService
+import com.voltless.priv.PrivPolicy
 
 /**
- * Runs inside Shizuku's UserService process as shell UID (normally 2000).
- * The hotspot start/stop logic below is carried over unchanged from the ConnectTimer project
- * (ITetheringConnector -> TetheringManager -> IWifiManager.stopSoftAp -> cmd wifi stop-softap),
- * and always verifies the real SoftAP state before reporting success.
+ * Runs inside our own privileged server process (PrivServerMain), as shell UID 2000 or root,
+ * never inside the normal app process. The hotspot start/stop logic below is carried over
+ * unchanged from the previous Shizuku-based ShellUserService (ITetheringConnector ->
+ * TetheringManager -> IWifiManager.stopSoftAp -> cmd wifi stop-softap), and always verifies the
+ * real SoftAP state before reporting success.
+ *
+ * Callers: either Voltless itself (first-party, via the handed-off binder) or, for a granted
+ * third-party app, Voltless's RestrictedPrivService wrapper running in Voltless's own process —
+ * so Binder.getCallingUid() here is always Voltless's uid, not the third-party app's. Voltless is
+ * responsible for every access decision before it forwards a call here; this class only enforces
+ * the narrow command/service allow-lists so a compromised or buggy app-process wrapper still
+ * cannot run arbitrary commands or reach arbitrary system services.
  */
-class ShellUserService : ICommandService.Stub() {
+class PrivServiceImpl(private val runningAsUid: Int) : IPrivService.Stub() {
+
+    private val lastErrors = ThreadLocal<String?>()
+
+    override fun getVersion(): String = PrivPolicy.SERVER_VERSION
+
+    override fun getUid(): Int = runningAsUid
+
+    override fun getLastError(): String = lastErrors.get() ?: ""
 
     override fun setHotspot(enabled: Boolean): String = setHotspotInternal(enabled)
 
     override fun getHotspotState(): Int = readHotspotState()
 
     override fun exec(command: String): String {
-        val allowed = setOf("svc bluetooth enable")
-        if (command !in allowed) return "FAILED: command not allowed"
+        if (command !in PrivPolicy.EXEC_ALLOWLIST) return "FAILED: command not allowed"
         return try { "OK: " + runCommand(*(listOf("/system/bin/svc") + command.split(" ").drop(1)).toTypedArray()).trim() } catch (e: Throwable) { "FAILED: ${e.message}" }
+    }
+
+    /**
+     * See IPrivService.transactRemote. Parcel.marshall()/unmarshall() round-trips plain value
+     * data correctly across this in-process call, but cannot carry a live Binder embedded inside
+     * [data] — that needs a named AIDL method instead, not this generic path.
+     */
+    override fun transactRemote(serviceName: String, code: Int, data: ByteArray, flags: Int): ByteArray? {
+        lastErrors.set(null)
+        if (serviceName !in PrivPolicy.SERVICE_ALLOWLIST) {
+            lastErrors.set("service '$serviceName' is not on the allow-list")
+            return null
+        }
+        val binder = try {
+            Class.forName("android.os.ServiceManager")
+                .getMethod("getService", String::class.java)
+                .invoke(null, serviceName) as? android.os.IBinder
+        } catch (e: Throwable) {
+            lastErrors.set("ServiceManager.getService failed: ${e.message}")
+            return null
+        } ?: run { lastErrors.set("service '$serviceName' is not running"); return null }
+
+        val inParcel = Parcel.obtain()
+        val outParcel = Parcel.obtain()
+        return try {
+            inParcel.unmarshall(data, 0, data.size)
+            inParcel.setDataPosition(0)
+            val ok = binder.transact(code, inParcel, outParcel, flags)
+            if (!ok) { lastErrors.set("transact() returned false"); return null }
+            outParcel.setDataPosition(0)
+            outParcel.marshall()
+        } catch (e: Throwable) {
+            lastErrors.set("${e.javaClass.simpleName}: ${e.message}")
+            null
+        } finally {
+            inParcel.recycle()
+            outParcel.recycle()
+        }
     }
 
     /** Reads the SoftAP configuration the system will use, so SSID/passphrase are never hard-coded. */
