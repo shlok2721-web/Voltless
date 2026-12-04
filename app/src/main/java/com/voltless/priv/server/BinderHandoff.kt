@@ -44,7 +44,7 @@ object BinderHandoff {
     }
 
     /** Builds a Context with system-level identity, the same way ShellUserService used to. */
-    private fun privilegedContext(): Context? = try {
+    fun privilegedContext(): Context? = try {
         val activityThread = Class.forName("android.app.ActivityThread")
         val current = runCatching {
             activityThread.getMethod("currentActivityThread").invoke(null)

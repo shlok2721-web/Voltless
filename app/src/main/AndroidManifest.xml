@@ -110,5 +110,21 @@
             android:excludeFromRecents="true"
             android:theme="@style/Theme.Voltless"
             android:label="Privileged access request" />
+
+        <!-- Shizuku permission prompt. Exported because the shell-uid server must be able to start
+             it; it only acts on a random per-request nonce the server issued. -->
+        <activity
+            android:name="com.voltless.priv.ui.ShizukuConsentActivity"
+            android:exported="true"
+            android:excludeFromRecents="true"
+            android:launchMode="singleTop"
+            android:theme="@style/Theme.Voltless"
+            android:label="Shizuku access request" />
+
+        <!-- Fallback notification when the server can't open the prompt directly. -->
+        <receiver
+            android:name="com.voltless.priv.ShizukuRequestReceiver"
+            android:enabled="true"
+            android:exported="true" />
     </application>
 </manifest>

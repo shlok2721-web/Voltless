@@ -36,6 +36,14 @@ import com.voltless.priv.starter.PrivStarter
 import com.voltless.priv.starter.SetupResult
 import kotlinx.coroutines.launch
 
+private data class ShizukuApp(
+    val uid: Int,
+    val packages: List<String>,
+    val allowed: Boolean,
+    val denied: Boolean,
+    val connected: Boolean,
+)
+
 class PrivSetupActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -78,6 +86,38 @@ private fun PrivSetupScreen() {
         }
         androidx.core.content.ContextCompat.registerReceiver(context, receiver, filter, androidx.core.content.ContextCompat.RECEIVER_EXPORTED)
         onDispose { runCatching { context.unregisterReceiver(receiver) } }
+    }
+
+    // Shizuku clients known to the server (those with a stored decision or attached right now).
+    var shizukuApps by remember { mutableStateOf<List<ShizukuApp>>(emptyList()) }
+    fun refreshShizuku() {
+        scope.launch {
+            shizukuApps = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                runCatching {
+                    val arr = org.json.JSONArray(PrivHost.service?.shizukuListClients() ?: "[]")
+                    (0 until arr.length()).map { i ->
+                        val o = arr.getJSONObject(i)
+                        val pk = o.getJSONArray("packages")
+                        ShizukuApp(
+                            uid = o.getInt("uid"),
+                            packages = (0 until pk.length()).map { pk.getString(it) },
+                            allowed = o.getBoolean("allowed"),
+                            denied = o.getBoolean("denied"),
+                            connected = o.getBoolean("connected"),
+                        )
+                    }
+                }.getOrDefault(emptyList())
+            }
+        }
+    }
+    LaunchedEffect(hostState) { if (hostState == PrivHost.State.CONNECTED) refreshShizuku() }
+    fun shizukuAction(block: (com.voltless.priv.IPrivService) -> Unit) {
+        scope.launch {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                runCatching { PrivHost.service?.let(block) }
+            }
+            refreshShizuku()
+        }
     }
 
     fun labelFor(pkg: String): String = runCatching {
@@ -207,7 +247,7 @@ private fun PrivSetupScreen() {
                         }
                     } else {
                         Text(
-                            "Uses Shizuku's protocol, which Voltless doesn't support.",
+                            "Uses the Shizuku API. Voltless serves it directly; see Shizuku apps below.",
                             style = MaterialTheme.typography.bodySmall,
                         )
                     }
@@ -227,6 +267,45 @@ private fun PrivSetupScreen() {
                             AccessStore.revoke(context, pkg)
                             grants.value = AccessStore.allGranted(context)
                         }) { Text("Revoke") }
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(24.dp))
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Text("Shizuku apps", style = MaterialTheme.typography.titleMedium)
+                Row {
+                    TextButton(onClick = ::refreshShizuku) { Text("Refresh") }
+                    TextButton(onClick = { shizukuAction { it.shizukuResendBinders() } }) { Text("Resend to apps") }
+                }
+            }
+            Text(
+                "Apps that use the Shizuku API are served by Voltless. If an app still says Shizuku isn't running, open it once, or tap Resend.",
+                style = MaterialTheme.typography.bodySmall,
+            )
+            if (shizukuApps.isEmpty()) {
+                Text("No Shizuku apps have asked for access yet.", style = MaterialTheme.typography.bodySmall)
+            }
+            shizukuApps.forEach { app ->
+                Column(modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
+                    Text(app.packages.firstOrNull()?.let { labelFor(it) } ?: "uid ${app.uid}")
+                    Text(
+                        app.packages.joinToString() + " · " +
+                            (if (app.allowed) "allowed" else if (app.denied) "blocked" else "not decided") +
+                            (if (app.connected) " · connected" else ""),
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (app.allowed) {
+                            OutlinedButton(onClick = { shizukuAction { it.shizukuForget(app.uid) } }) { Text("Revoke") }
+                        } else {
+                            Button(onClick = { shizukuAction { it.shizukuSetAllowed(app.uid, true) } }) { Text("Allow") }
+                        }
+                        if (!app.denied) {
+                            TextButton(onClick = { shizukuAction { it.shizukuSetAllowed(app.uid, false) } }) { Text("Block") }
+                        } else {
+                            TextButton(onClick = { shizukuAction { it.shizukuForget(app.uid) } }) { Text("Unblock") }
+                        }
                     }
                 }
             }

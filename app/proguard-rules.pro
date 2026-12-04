@@ -6,6 +6,11 @@
 -keep class com.voltless.priv.** { *; }
 -keep class com.voltless.priv.api.** { *; }
 
+# ---- Shizuku wire protocol ------------------------------------------------------------------
+# BinderContainer is unparcelled by *name* inside client apps, and the AIDL stubs/descriptors are
+# the contract itself; none of it may be renamed or stripped.
+-keep class moe.shizuku.** { *; }
+
 # ---- libadb-android (wireless debugging client) -----------------------------------------
 -keep class io.github.muntashirakon.adb.** { *; }
 -dontwarn io.github.muntashirakon.**

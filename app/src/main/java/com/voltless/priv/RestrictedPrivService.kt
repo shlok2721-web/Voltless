@@ -49,4 +49,12 @@ class RestrictedPrivService(
 
     override fun transactRemote(serviceName: String, code: Int, data: ByteArray, flags: Int): ByteArray? =
         guarded(requireFull = true, deniedValue = null) { it.transactRemote(serviceName, code, data, flags) }
+
+    // The Shizuku admin calls are for Voltless's own UI only; a wrapped third party gets nothing.
+    override fun shizukuPendingInfo(nonce: String): String = ""
+    override fun shizukuResolve(nonce: String, allowed: Boolean, onetime: Boolean) {}
+    override fun shizukuListClients(): String = "[]"
+    override fun shizukuSetAllowed(uid: Int, allowed: Boolean) {}
+    override fun shizukuForget(uid: Int) {}
+    override fun shizukuResendBinders() {}
 }

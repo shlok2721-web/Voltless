@@ -4,6 +4,8 @@
          visibility hides Voltless's provider from the caller, resolver.call() throws "unknown
          authority", and Voltless never even sees the request. -->
     <queries>
+        <provider android:authorities="moe.shizuku.privileged.api.voltless.priv" />
+        <package android:name="moe.shizuku.privileged.api.voltless" />
         <provider android:authorities="com.voltless.companion.priv" />
         <package android:name="com.voltless.companion" />
     </queries>

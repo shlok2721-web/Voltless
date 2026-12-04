@@ -6,7 +6,7 @@ package com.voltless.priv
  */
 object PrivPolicy {
     /** Bump when IPrivService or PrivServiceImpl's behaviour changes incompatibly. */
-    const val SERVER_VERSION = "voltless-priv-1"
+    const val SERVER_VERSION = "voltless-priv-2-shizuku"
 
     /** authority of PrivProvider, the handoff point other apps and our own UI talk to. */
     fun providerAuthority(applicationId: String) = "$applicationId.priv"
@@ -16,6 +16,9 @@ object PrivPolicy {
     const val EXTRA_BINDER = "binder"
     const val EXTRA_TOKEN = "token"
     const val EXTRA_UID = "uid"
+
+    /** PrivProvider method the server (shell/root only) uses to re-attach itself to the app process. */
+    const val METHOD_ATTACH_SERVER = "attachServer"
 
     /** Exact strings accepted by IPrivService.exec(). Never pass a caller-built string through. */
     val EXEC_ALLOWLIST: Set<String> = setOf(

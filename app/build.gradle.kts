@@ -9,7 +9,10 @@ android {
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "com.voltless.companion"
+        // Kept under moe.shizuku.privileged.api.* with "voltless" in it. Shizuku clients do not detect the
+        // server by package name (they wait for the binder it pushes into their own provider), so this
+        // is only for tools that like to see a Shizuku-looking id. Change freely.
+        applicationId = "moe.shizuku.privileged.api.voltless"
         minSdk = 29
         targetSdk = 35
         versionCode = 1
@@ -31,6 +34,7 @@ android {
     buildFeatures {
         compose = true
         buildConfig = true
+        aidl = true // moe.shizuku.server.* (Shizuku's own wire contract) lives in app/src/main/aidl
     }
 
     compileOptions {

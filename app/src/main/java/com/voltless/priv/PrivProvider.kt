@@ -23,6 +23,7 @@ class PrivProvider : ContentProvider() {
 
     override fun call(method: String, arg: String?, extras: Bundle?): Bundle {
         val result = Bundle()
+        if (method == PrivPolicy.METHOD_ATTACH_SERVER) return attachServer(extras)
         if (method != METHOD_REQUEST_ACCESS) {
             result.putString(KEY_STATUS, STATUS_UNKNOWN_METHOD)
             return result
@@ -61,6 +62,26 @@ class PrivProvider : ContentProvider() {
         result.putBinder(KEY_BINDER, wrapper)
         result.putString(KEY_STATUS, STATUS_GRANTED)
         result.putString(KEY_SCOPE, grant.scope.id)
+        return result
+    }
+
+    /**
+     * The privileged server calls this (through ActivityManager, as shell or root) to hand us its
+     * binder — at start-up and again whenever this app's process starts. The caller's uid is
+     * enforced by the kernel, so only uid 2000/0 can ever get through; any other app is refused.
+     */
+    private fun attachServer(extras: Bundle?): Bundle {
+        val result = Bundle()
+        val caller = Binder.getCallingUid()
+        if (caller != 2000 && caller != 0) {
+            result.putString(KEY_STATUS, STATUS_DENIED)
+            return result
+        }
+        val binder = extras?.getBinder(PrivPolicy.EXTRA_BINDER)
+        if (binder != null && binder.pingBinder()) {
+            PrivHost.attach(binder)
+            result.putString(KEY_STATUS, STATUS_GRANTED)
+        }
         return result
     }
 

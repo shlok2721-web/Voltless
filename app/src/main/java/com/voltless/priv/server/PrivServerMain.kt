@@ -17,6 +17,24 @@ import android.os.Process
  * PrivServerReceiver trust a handoff broadcast instead of a forged one from some other app.
  */
 object PrivServerMain {
+    /** The running server instance, so the Shizuku layer can hand it to Voltless's app process. */
+    @Volatile var service: PrivServiceImpl? = null
+        private set
+
+    /** An earlier run (older build, or a previous setup) would otherwise keep serving stale code. */
+    private fun killStaleServers() {
+        val me = Process.myPid()
+        val dirs = java.io.File("/proc").listFiles() ?: return
+        for (d in dirs) {
+            val pid = d.name.toIntOrNull() ?: continue
+            if (pid == me) continue
+            val cmd = runCatching { java.io.File(d, "cmdline").readText() }.getOrNull() ?: continue
+            // Only real server processes: not the adb/su shell that merely has the command in its argv.
+            val isServer = cmd.startsWith("voltless_priv") || cmd.startsWith("app_process") || cmd.startsWith("/system/bin/app_process")
+            if (isServer && cmd.contains("com.voltless.priv.server.PrivServerMain")) runCatching { Process.killProcess(pid) }
+        }
+    }
+
     @JvmStatic
     fun main(args: Array<String>) {
         if (args.size < 2) {
@@ -27,9 +45,11 @@ object PrivServerMain {
         val token = args[1]
         val uid = Process.myUid()
 
+        killStaleServers()
         Looper.prepareMainLooper()
 
         val service = PrivServiceImpl(runningAsUid = uid)
+        this.service = service
 
         // Deliver our binder to the app process. Retries a few times since, on the wireless-adb
         // path, the app may still be cold-starting in response to the same setup tap.
@@ -37,6 +57,18 @@ object PrivServerMain {
         if (!handedOff) {
             System.err.println("voltless-priv: could not hand off binder to $applicationId, exiting")
             return
+        }
+
+        // Speak Shizuku's protocol too, so other apps see this as a Shizuku service provider.
+        // Never allowed to take the hotspot server down if it fails to start.
+        try {
+            com.voltless.priv.shizuku.Sys.waitForServices()
+            val managerUid = com.voltless.priv.shizuku.Sys.packageUid(applicationId, 0)
+            val shizuku = com.voltless.priv.shizuku.ShizukuServer(applicationId, managerUid)
+            service.shizuku = shizuku
+            shizuku.start()
+        } catch (t: Throwable) {
+            System.err.println("voltless-priv: Shizuku layer failed to start: $t")
         }
 
         System.err.println("voltless-priv: server running as uid=$uid, version=${service.getVersion()}")

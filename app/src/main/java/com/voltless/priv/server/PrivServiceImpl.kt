@@ -32,6 +32,21 @@ class PrivServiceImpl(private val runningAsUid: Int) : IPrivService.Stub() {
 
     private val lastErrors = ThreadLocal<String?>()
 
+    /** Set by PrivServerMain once the Shizuku protocol layer is up. */
+    @Volatile var shizuku: com.voltless.priv.shizuku.ShizukuServer? = null
+
+    override fun shizukuPendingInfo(nonce: String): String = shizuku?.pendingInfo(nonce) ?: ""
+
+    override fun shizukuResolve(nonce: String, allowed: Boolean, onetime: Boolean) { shizuku?.resolve(nonce, allowed, onetime) }
+
+    override fun shizukuListClients(): String = shizuku?.listClients() ?: "[]"
+
+    override fun shizukuSetAllowed(uid: Int, allowed: Boolean) { shizuku?.setAllowed(uid, allowed) }
+
+    override fun shizukuForget(uid: Int) { shizuku?.forget(uid) }
+
+    override fun shizukuResendBinders() { shizuku?.resendBinders() }
+
     override fun getVersion(): String = PrivPolicy.SERVER_VERSION
 
     override fun getUid(): Int = runningAsUid

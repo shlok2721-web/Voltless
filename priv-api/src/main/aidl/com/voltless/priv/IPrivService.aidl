@@ -40,4 +40,24 @@ interface IPrivService {
 
     /** Human-readable detail for the most recent transactRemote() failure on this call's thread. */
     String getLastError();
+
+    // ---- Shizuku compatibility layer (used only by Voltless's own UI) -------------------------
+
+    /** JSON {"package","uid"} for a pending Shizuku permission request, or "" if unknown/expired. */
+    String shizukuPendingInfo(String nonce);
+
+    /** The user's answer to a pending Shizuku permission request. */
+    void shizukuResolve(String nonce, boolean allowed, boolean onetime);
+
+    /** JSON array of {"uid","packages","allowed","denied","connected"} for Shizuku client apps. */
+    String shizukuListClients();
+
+    /** Allow (true) or block (false) a Shizuku client uid for good. */
+    void shizukuSetAllowed(int uid, boolean allowed);
+
+    /** Forget the stored decision for a uid, so the app is asked again. */
+    void shizukuForget(int uid);
+
+    /** Push the Shizuku binder to every client app again. */
+    void shizukuResendBinders();
 }

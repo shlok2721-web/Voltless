@@ -21,17 +21,18 @@ sealed class PrivAccessResult {
  * first call for a never-before-seen app blocks while Voltless shows its own consent dialog.
  */
 object PrivApi {
-    private const val VOLTLESS_APPLICATION_ID = "com.voltless.companion" // CHECK: match app/build.gradle.kts applicationId
+    // Current id first; the old one is kept so apps built against older Voltless still resolve.
+    private val VOLTLESS_APPLICATION_IDS = listOf("moe.shizuku.privileged.api.voltless", "com.voltless.companion")
     private const val METHOD = "requestAccess"
 
     fun requestAccess(context: Context): PrivAccessResult {
-        val authority = "$VOLTLESS_APPLICATION_ID.priv"
         val resolver: ContentResolver = context.contentResolver
-        val result: Bundle = try {
-            resolver.call(authority, METHOD, null, null) ?: return PrivAccessResult.HostNotInstalled
-        } catch (e: Exception) {
-            return PrivAccessResult.HostNotInstalled
+        var found: Bundle? = null
+        for (id in VOLTLESS_APPLICATION_IDS) {
+            found = try { resolver.call("$id.priv", METHOD, null, null) } catch (e: Exception) { null }
+            if (found != null) break
         }
+        val result: Bundle = found ?: return PrivAccessResult.HostNotInstalled
 
         return when (result.getString("status")) {
             "granted" -> {
