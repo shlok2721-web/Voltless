@@ -70,3 +70,12 @@ dependencies {
     // Used only to mint the self-signed client certificate for the adb TLS handshake.
     implementation("org.bouncycastle:bcpkix-jdk18on:1.78.1")
 }
+
+// libadb-android pulls in the old bcprov-jdk15on (1.69) transitively, which clashes with the
+// bcprov-jdk18on that bcpkix-jdk18on needs (same package names -> duplicate classes). Keep only
+// the jdk18on family; it is API-compatible with what libadb-android expects.
+configurations.all {
+    exclude(group = "org.bouncycastle", module = "bcprov-jdk15on")
+    exclude(group = "org.bouncycastle", module = "bcpkix-jdk15on")
+    exclude(group = "org.bouncycastle", module = "bcutil-jdk15on")
+}
