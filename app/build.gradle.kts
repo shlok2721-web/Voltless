@@ -30,6 +30,23 @@ android {
         jvmTarget = "17"
     }
 
+    packaging {
+        resources {
+            // BouncyCastle jars (bcprov/bcpkix/bcutil) each ship the same META-INF metadata files.
+            excludes += setOf(
+                "META-INF/versions/9/OSGI-INF/MANIFEST.MF",
+                "META-INF/versions/**/OSGI-INF/MANIFEST.MF",
+                "META-INF/MANIFEST.MF",
+                "META-INF/*.version",
+                "META-INF/DEPENDENCIES",
+                "META-INF/LICENSE*",
+                "META-INF/NOTICE*",
+                "META-INF/AL2.0",
+                "META-INF/LGPL2.1"
+            )
+        }
+    }
+
     lint {
         checkReleaseBuilds = false
         abortOnError = false
