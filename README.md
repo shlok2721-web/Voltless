@@ -211,25 +211,145 @@ If the phone isn't found automatically, enter its Bluetooth address in the lapto
 
 ---
 
-## Building
+## Install on Linux
 
-> **Note:** this code base is under active development. Expect rough edges and report build
-> errors as issues.
+Voltless can be built directly from Git and installed for the current user. The installer
+renames the compiled executable to `voltless`, installs the application icon from `assets/`,
+and creates a desktop entry named `voltless.desktop`. No `sudo` is used for the user-level
+installation.
 
-### Linux
+### One-command installation from Git
+
+**Requirements:** Git, Rust/Cargo (stable), GTK 4 development files, GLib, D-Bus development
+files, a C compiler and `pkg-config`.
+
+On Arch Linux:
 
 ```bash
-# Debian / Ubuntu
-sudo apt install build-essential pkg-config libgtk-4-dev libglib2.0-dev libdbus-1-dev
+sudo pacman -S --needed git rust gtk4 glib2 dbus pkgconf base-devel
+```
 
-cd Voltless-archbook-daemon
+On Debian / Ubuntu:
+
+```bash
+sudo apt install git build-essential pkg-config libgtk-4-dev libglib2.0-dev libdbus-1-dev
+```
+
+Then run:
+
+```bash
+set -euo pipefail
+
+REPO="https://github.com/shlok2721-web/Voltless.git"
+BUILD_DIR="$(mktemp -d)"
+BIN_DIR="$HOME/.local/bin"
+DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}"
+APP_DIR="$DATA_DIR/applications"
+ICON_DIR="$DATA_DIR/icons/hicolor/scalable/apps"
+APP_NAME="voltless"
+APP="$BIN_DIR/$APP_NAME"
+
+trap 'rm -rf "$BUILD_DIR"' EXIT
+
+git clone --depth 1 "$REPO" "$BUILD_DIR/Voltless"
+cd "$BUILD_DIR/Voltless"
+
+cargo build --release
+
+install -d "$BIN_DIR" "$APP_DIR" "$ICON_DIR"
+install -m 0755 target/release/airdrop-lan "$APP"
+install -m 0644 assets/voltless.svg "$ICON_DIR/$APP_NAME.svg"
+
+cat > "$APP_DIR/$APP_NAME.desktop" <<EOF
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Voltless
+Comment=Send files between Android and Linux
+Exec="$APP" %U
+TryExec="$APP"
+Icon=$APP_NAME
+Terminal=false
+StartupNotify=true
+Categories=Utility;Network;FileTransfer;
+EOF
+
+if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database "$APP_DIR" || true
+fi
+
+printf '\nVoltless was installed successfully.\n'
+printf 'Executable: %s\n' "$APP"
+printf 'Desktop entry: %s\n' "$APP_DIR/$APP_NAME.desktop"
+printf 'Icon: %s\n' "$ICON_DIR/$APP_NAME.svg"
+printf '\nLaunch it from your application menu or run: voltless\n'
+printf 'If ~/.local/bin is not in PATH, add it to your shell configuration.\n'
+```
+
+The installed executable and desktop-entry file use the same basename:
+
+| Component | Location |
+|---|---|
+| Executable | `~/.local/bin/voltless` |
+| Desktop entry | `~/.local/share/applications/voltless.desktop` |
+| SVG application icon | `~/.local/share/icons/hicolor/scalable/apps/voltless.svg` |
+
+If `XDG_DATA_HOME` is set, the desktop entry and icon are installed under that data directory
+instead of `~/.local/share`. The desktop launcher uses the executable's absolute path, so it
+does not depend on the desktop environment inheriting your shell's `PATH`.
+
+### Build and install from an existing clone
+
+From the root of the cloned Voltless repository:
+
+```bash
+cargo build --release
+
+DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}"
+
+install -Dm755 target/release/airdrop-lan "$HOME/.local/bin/voltless"
+install -Dm644 assets/voltless.svg \
+    "$DATA_DIR/icons/hicolor/scalable/apps/voltless.svg"
+
+mkdir -p "$DATA_DIR/applications"
+cat > "$DATA_DIR/applications/voltless.desktop" <<EOF
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Voltless
+Comment=Send files between Android and Linux
+Exec="$HOME/.local/bin/voltless" %U
+TryExec="$HOME/.local/bin/voltless"
+Icon=voltless
+Terminal=false
+StartupNotify=true
+Categories=Utility;Network;FileTransfer;
+EOF
+
+if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database "$DATA_DIR/applications" || true
+fi
+```
+
+### Build manually without installing
+
+```bash
 cargo build --release
 ./target/release/airdrop-lan
 ```
 
-The workflow in `.github/workflows/build.yml` builds the optimised binary on every push and
-attaches `voltless-linux-x86_64.tar.gz` plus a SHA-256 checksum to tagged releases (`v*`).
-The binary is dynamically linked and expects GTK, GLib, BlueZ and D-Bus on the host.
+The source binary is named `airdrop-lan` by the current build configuration. The install
+commands above rename it to `voltless` when copying it into the user's executable directory.
+
+### Prebuilt release
+
+The GitHub Actions workflow builds the optimized Linux binary and uploads
+`voltless-linux-x86_64.tar.gz` with a SHA-256 checksum as a workflow artifact. For tags matching
+`v*`, it also attaches both files to a GitHub Release. The packaged binary is dynamically linked
+and expects GTK, GLib, BlueZ and D-Bus on the host.
+
+> **Note:** this code base is under active development. Expect rough edges and report build
+> errors as issues.
 
 ### Android
 
@@ -247,8 +367,8 @@ notable third-party dependency.
 Run the bundled diagnostic from the laptop. It needs only Python 3 and BlueZ:
 
 ```bash
-python3 Voltless-archbook-daemon/tools/voltless-btdiag.py AA:BB:CC:DD:EE:FF
-python3 Voltless-archbook-daemon/tools/voltless-btdiag.py AA:BB:CC:DD:EE:FF --probe
+python3 tools/voltless-btdiag.py AA:BB:CC:DD:EE:FF
+python3 tools/voltless-btdiag.py AA:BB:CC:DD:EE:FF --probe
 ```
 
 It prints, step by step, what `bluetoothctl` knows about the phone, which RFCOMM channel the
