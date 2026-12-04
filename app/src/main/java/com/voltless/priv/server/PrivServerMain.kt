@@ -27,7 +27,7 @@ object PrivServerMain {
         val token = args[1]
         val uid = Process.myUid()
 
-        Looper.prepareMainLoop()
+        Looper.prepareMainLooper()
 
         val service = PrivServiceImpl(runningAsUid = uid)
 

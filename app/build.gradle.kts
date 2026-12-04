@@ -67,7 +67,6 @@ dependencies {
     // tracker as of writing — but check github.com/MuntashirAkon/libadb-android for a newer tag
     // before building, since this was pinned without being able to browse its releases page.
     implementation("com.github.MuntashirAkon:libadb-android:1.0.1")
-    // Portable (non-hidden-API) sun.security.x509 classes, used only to mint the self-signed
-    // client certificate VoltlessAdbConnectionManager presents during the adb TLS handshake.
-    implementation("com.github.MuntashirAkon:sun-security-android:1.1")
+    // Used only to mint the self-signed client certificate for the adb TLS handshake.
+    implementation("org.bouncycastle:bcpkix-jdk18on:1.78.1")
 }
