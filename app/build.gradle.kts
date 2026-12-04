@@ -16,6 +16,17 @@ android {
         versionName = "1.0.0"
     }
 
+    // Only ship English strings; AppCompat/Material/Compose translations are dead weight here.
+    androidResources {
+        localeFilters += "en"
+    }
+
+    // Don't embed Play-only dependency metadata blobs in the APK.
+    dependenciesInfo {
+        includeInApk = false
+        includeInBundle = false
+    }
+
     buildFeatures {
         compose = true
         buildConfig = true
@@ -42,7 +53,16 @@ android {
                 "META-INF/LICENSE*",
                 "META-INF/NOTICE*",
                 "META-INF/AL2.0",
-                "META-INF/LGPL2.1"
+                "META-INF/LGPL2.1",
+                "META-INF/*.kotlin_module",
+                "META-INF/proguard/**",
+                "META-INF/maven/**",
+                "META-INF/services/javax.*",
+                "DebugProbesKt.bin",
+                "kotlin-tooling-metadata.json",
+                "kotlin/**",
+                "**/*.kotlin_builtins",
+                "**/*.kotlin_metadata"
             )
         }
     }
@@ -54,7 +74,12 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
             // Signed with the auto-generated debug keystore so the CI APK installs directly.
             // Replace with your own keystore before distributing beyond your own devices.
             signingConfig = signingConfigs.getByName("debug")
