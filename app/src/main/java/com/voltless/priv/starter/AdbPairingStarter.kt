@@ -10,6 +10,7 @@ import android.content.Intent
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.os.Build
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import io.github.muntashirakon.adb.AdbStream
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -68,12 +69,16 @@ class AdbPairingStarter(private val context: Context) {
             VoltlessAdbConnectionManager.reset()
             val manager = VoltlessAdbConnectionManager.getInstance(identity)
 
+            Log.w(TAG, "pairing with ${pairingTarget.host.hostAddress}:${pairingTarget.port}")
             val paired = manager.pair(pairingTarget.host.hostAddress, pairingTarget.port, code)
             if (!paired) return fail("Pairing was rejected. Check the code and try again.")
 
             val connectTarget = discover(SERVICE_TYPE_CONNECT).also { onStep?.invoke(Step.DiscoveringConnectService) }
             onStep?.invoke(Step.Connecting)
-            manager.connect(connectTarget.host.hostAddress, connectTarget.port)
+            Log.w(TAG, "connecting to ${connectTarget.host.hostAddress}:${connectTarget.port}")
+            if (!manager.connect(connectTarget.host.hostAddress, connectTarget.port)) {
+                return fail("Paired, but connecting to the device's adb daemon failed.")
+            }
 
             onStep?.invoke(Step.StartingServer)
             val ran = runServerCommand(manager, token)
@@ -81,6 +86,7 @@ class AdbPairingStarter(private val context: Context) {
             onStep?.invoke(Step.Done)
             true
         } catch (e: Throwable) {
+            Log.e(TAG, "start() failed", e)
             fail(e.message ?: e.javaClass.simpleName)
         }
     }
@@ -92,13 +98,17 @@ class AdbPairingStarter(private val context: Context) {
             val manager = VoltlessAdbConnectionManager.getInstance(identity)
             val connectTarget = discover(SERVICE_TYPE_CONNECT).also { onStep?.invoke(Step.DiscoveringConnectService) }
             onStep?.invoke(Step.Connecting)
-            manager.connect(connectTarget.host.hostAddress, connectTarget.port)
+            Log.w(TAG, "reconnecting to ${connectTarget.host.hostAddress}:${connectTarget.port}")
+            if (!manager.connect(connectTarget.host.hostAddress, connectTarget.port)) {
+                return fail("Could not connect to the device's adb daemon. Re-pair if this keeps happening.")
+            }
 
             onStep?.invoke(Step.StartingServer)
             val ran = runServerCommand(manager, token)
             if (ran) onStep?.invoke(Step.Done)
             ran
         } catch (e: Throwable) {
+            Log.e(TAG, "reconnect() failed", e)
             fail(e.message ?: e.javaClass.simpleName); false
         }
     }
@@ -107,16 +117,27 @@ class AdbPairingStarter(private val context: Context) {
         val apkPath = context.applicationInfo.sourceDir
         val applicationId = context.packageName
         val mainClass = "com.voltless.priv.server.PrivServerMain"
-        val command = "nohup app_process -Djava.class.path=$apkPath /system/bin " +
-            "--nice-name=voltless_priv $mainClass $applicationId $token > /dev/null 2>&1 &\n"
-        val stream: AdbStream = manager.openStream("shell:$command")
-        // The command is already embedded in the shell: service string above (adb's usual
-        // non-interactive form, "shell:<command>"), so nothing more needs writing — just confirm
-        // the stream opened, then let it close; the spawned process keeps running via nohup/&.
+        // setsid + nohup + & so the server survives this adb shell closing; output goes to a file in
+        // /data/local/tmp (writable by shell) so a crash on startup can be inspected afterwards.
+        val command = "setsid nohup app_process -Djava.class.path=$apkPath /system/bin " +
+            "--nice-name=voltless_priv $mainClass $applicationId $token " +
+            "> /data/local/tmp/voltless_priv.log 2>&1 &"
         return try {
-            stream.close()
+            val stream: AdbStream = manager.openStream("shell:$command")
+            // Drain until the shell exits (immediately, since the command is backgrounded). Closing
+            // the stream straight after opening can tear the shell down before it forks the server.
+            val input = stream.openInputStream()
+            val buf = ByteArray(1024)
+            val deadline = System.currentTimeMillis() + 5_000
+            while (System.currentTimeMillis() < deadline) {
+                val n = input.read(buf)
+                if (n < 0) break
+                Log.w(TAG, "shell output: " + String(buf, 0, n))
+            }
+            runCatching { stream.close() }
             true
-        } catch (_: Throwable) {
+        } catch (e: Throwable) {
+            Log.e(TAG, "runServerCommand failed", e)
             false
         }
     }
@@ -207,6 +228,7 @@ class AdbPairingStarter(private val context: Context) {
     }
 
     companion object {
+        private const val TAG = "VoltlessAdb"
         private const val SERVICE_TYPE_PAIRING = "_adb-tls-pairing._tcp"
         private const val SERVICE_TYPE_CONNECT = "_adb-tls-connect._tcp"
         private const val CHANNEL_ID = "voltless_priv_setup"

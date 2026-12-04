@@ -9,13 +9,19 @@
 # ---- libadb-android (wireless debugging client) -----------------------------------------
 -keep class io.github.muntashirakon.adb.** { *; }
 -dontwarn io.github.muntashirakon.**
+# libadb loads this by Class.forName("org.conscrypt.OpenSSLProvider"); without it R8 drops the class,
+# libadb silently falls back to the platform TLS and pairing fails.
+-keep class org.conscrypt.** { *; }
 -dontwarn org.conscrypt.**
+-keep class io.github.muntashirakon.adb.** { *; }
+-keep class io.github.muntashirakon.spake2.** { *; }
+-keep class com.github.muntashirakon.** { *; }
+-dontwarn com.github.muntashirakon.**
 -dontwarn android.sun.**
 
 # ---- BouncyCastle: only the X.509 builder/signer path is used (CertGenerator) -------------
 -dontwarn org.bouncycastle.**
 -dontwarn javax.naming.**
--keep class org.bouncycastle.jcajce.provider.asymmetric.rsa.** { *; }
 
 # ---- Misc ---------------------------------------------------------------------------------
 -dontwarn kotlinx.coroutines.debug.**
