@@ -14,11 +14,9 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = "1.0.0"
-    }
-
-    // Only ship English strings; AppCompat/Material/Compose translations are dead weight here.
-    androidResources {
-        localeFilters += "en"
+        // Only ship English strings; AppCompat/Material/Compose translations are dead weight here.
+        // (AGP 8.7 API; `androidResources.localeFilters` only exists from AGP 8.8.)
+        resourceConfigurations += "en"
     }
 
     // Don't embed Play-only dependency metadata blobs in the APK.
