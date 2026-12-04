@@ -12,6 +12,7 @@ import androidx.compose.ui.unit.dp
 import com.voltless.priv.AccessStore
 import com.voltless.priv.ConsentCoordinator
 import com.voltless.priv.ConsentDecision
+import com.voltless.priv.PendingRequests
 import com.voltless.priv.PrivScope
 
 /**
@@ -37,6 +38,8 @@ class ConsentActivity : ComponentActivity() {
                     appLabel = label,
                     packageName = packageName,
                     onDecision = { decision ->
+                        if (decision.approved) AccessStore.grant(this, packageName, decision.scope)
+                        PendingRequests.remove(this, packageName)
                         ConsentCoordinator.resolve(requestId, decision)
                         finish()
                     }
@@ -48,10 +51,8 @@ class ConsentActivity : ComponentActivity() {
     override fun onDestroy() {
         // If the user dismisses this (back button, task switch) without tapping a button, don't
         // leave PrivProvider's caller blocked for the full timeout for no reason.
-        val requestId = intent.getStringExtra(EXTRA_REQUEST_ID)
-        if (isFinishing && requestId != null) {
-            ConsentCoordinator.resolve(requestId, ConsentDecision(approved = false, scope = PrivScope.READ_ONLY))
-        }
+        // Dismissing without a choice leaves the request pending in Privilege setup > Access
+        // requests, where the user can still allow or deny it.
         super.onDestroy()
     }
 

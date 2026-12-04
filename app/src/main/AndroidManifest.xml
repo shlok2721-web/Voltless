@@ -30,6 +30,11 @@
     <!-- Re-elevate on boot when the privileged server's last run used root -->
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
+    <!-- Lets Privilege setup scan installed apps for ones that declare they need privileged access -->
+    <uses-permission
+        android:name="android.permission.QUERY_ALL_PACKAGES"
+        tools:ignore="QueryAllPackagesPermission" />
+
     <uses-feature android:name="android.hardware.bluetooth" android:required="true" />
 
     <application

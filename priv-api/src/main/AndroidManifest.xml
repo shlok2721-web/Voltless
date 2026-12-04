@@ -1,1 +1,18 @@
-<manifest xmlns:android="http://schemas.android.com/apk/res/android" />
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- Merged into every app that depends on :priv-api. Without it, Android 11+ package
+         visibility hides Voltless's provider from the caller, resolver.call() throws "unknown
+         authority", and Voltless never even sees the request. -->
+    <queries>
+        <provider android:authorities="com.voltless.companion.priv" />
+        <package android:name="com.voltless.companion" />
+    </queries>
+
+    <application>
+        <!-- Lets Voltless find, by scanning installed apps, every app that needs privileged
+             access, so it can list them for the user to authorize without waiting for a call. -->
+        <meta-data
+            android:name="com.voltless.priv.REQUIRES_ACCESS"
+            android:value="true" />
+    </application>
+</manifest>

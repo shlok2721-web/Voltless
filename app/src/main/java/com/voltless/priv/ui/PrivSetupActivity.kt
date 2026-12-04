@@ -22,10 +22,16 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
+import android.content.BroadcastReceiver
+import android.content.IntentFilter
+import androidx.compose.runtime.DisposableEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.voltless.priv.AccessStore
 import com.voltless.priv.CallLog
+import com.voltless.priv.AppScanner
+import com.voltless.priv.PendingRequests
 import com.voltless.priv.PrivHost
+import com.voltless.priv.PrivScope
 import com.voltless.priv.starter.PrivStarter
 import com.voltless.priv.starter.SetupResult
 import kotlinx.coroutines.launch
@@ -46,6 +52,37 @@ private fun PrivSetupScreen() {
     val hostState by PrivHost.state.collectAsStateWithLifecycle()
     val grants = remember { mutableStateOf(AccessStore.allGranted(context)) }
     val log by CallLog.entries.collectAsStateWithLifecycle()
+    val pending by PendingRequests.requests.collectAsStateWithLifecycle()
+    LaunchedEffect(Unit) { PendingRequests.refresh(context) }
+
+    // Actively look for apps that declare they need privileged access.
+    var detected by remember { mutableStateOf<List<AppScanner.Candidate>>(emptyList()) }
+    var scanning by remember { mutableStateOf(false) }
+    fun scanApps() {
+        scanning = true
+        scope.launch {
+            detected = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) { AppScanner.scan(context) }
+            scanning = false
+        }
+    }
+    LaunchedEffect(Unit) { scanApps() }
+    // Re-scan when an app is installed or updated while this screen is open.
+    DisposableEffect(Unit) {
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(c: Context, i: Intent) { scanApps() }
+        }
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_PACKAGE_ADDED)
+            addAction(Intent.ACTION_PACKAGE_REPLACED)
+            addDataScheme("package")
+        }
+        androidx.core.content.ContextCompat.registerReceiver(context, receiver, filter, androidx.core.content.ContextCompat.RECEIVER_EXPORTED)
+        onDispose { runCatching { context.unregisterReceiver(receiver) } }
+    }
+
+    fun labelFor(pkg: String): String = runCatching {
+        context.packageManager.getApplicationLabel(context.packageManager.getApplicationInfo(pkg, 0)).toString()
+    }.getOrDefault(pkg)
 
     fun runSetup() {
         running = true
@@ -72,9 +109,12 @@ private fun PrivSetupScreen() {
         val token = UUID.randomUUID().toString()
         PrivHost.currentToken = token
         val pkg = context.packageName
-        usbCommand = "adb shell 'app_process " +
+        // Detached (setsid + nohup + &, stdin closed) so the server keeps running after the USB
+        // cable is removed or the adb session ends. Output goes to a log for troubleshooting.
+        usbCommand = "adb shell 'setsid nohup app_process " +
             "-Djava.class.path=$(pm path $pkg | cut -d: -f2) /system/bin " +
-            "--nice-name=voltless_priv com.voltless.priv.server.PrivServerMain $pkg $token'"
+            "--nice-name=voltless_priv com.voltless.priv.server.PrivServerMain $pkg $token " +
+            "> /data/local/tmp/voltless_priv.log 2>&1 < /dev/null &'"
         status = "Run the command below on your computer (phone connected via USB, USB debugging on). Waiting up to 10 minutes…"
         scope.launch {
             val attached = withTimeoutOrNull(600_000L) {
@@ -111,6 +151,67 @@ private fun PrivSetupScreen() {
             status?.let {
                 Spacer(Modifier.height(12.dp))
                 Text(it)
+            }
+
+            Spacer(Modifier.height(24.dp))
+            Text("Access requests", style = MaterialTheme.typography.titleMedium)
+            if (pending.isEmpty()) {
+                Text("No apps are waiting for access.", style = MaterialTheme.typography.bodySmall)
+            }
+            pending.forEach { req ->
+                Column(modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
+                    Text(labelFor(req.packageName))
+                    Text(req.packageName, style = MaterialTheme.typography.bodySmall)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(onClick = {
+                            AccessStore.grant(context, req.packageName, PrivScope.FULL)
+                            PendingRequests.remove(context, req.packageName)
+                            grants.value = AccessStore.allGranted(context)
+                        }) { Text("Allow full") }
+                        OutlinedButton(onClick = {
+                            AccessStore.grant(context, req.packageName, PrivScope.READ_ONLY)
+                            PendingRequests.remove(context, req.packageName)
+                            grants.value = AccessStore.allGranted(context)
+                        }) { Text("Read-only") }
+                        TextButton(onClick = { PendingRequests.remove(context, req.packageName) }) { Text("Deny") }
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(24.dp))
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Text("Detected apps needing access", style = MaterialTheme.typography.titleMedium)
+                TextButton(onClick = ::scanApps, enabled = !scanning) { Text(if (scanning) "Scanning…" else "Scan") }
+            }
+            val pendingPkgs = pending.map { it.packageName }.toSet()
+            val shown = detected.filter { it.packageName !in pendingPkgs }
+            if (shown.isEmpty()) {
+                Text("No other apps found that declare they need access.", style = MaterialTheme.typography.bodySmall)
+            }
+            shown.forEach { app ->
+                Column(modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
+                    Text(app.label)
+                    Text(app.packageName, style = MaterialTheme.typography.bodySmall)
+                    if (app.voltlessCompatible) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(onClick = {
+                                AccessStore.grant(context, app.packageName, PrivScope.FULL)
+                                grants.value = AccessStore.allGranted(context)
+                                scanApps()
+                            }) { Text("Allow full") }
+                            OutlinedButton(onClick = {
+                                AccessStore.grant(context, app.packageName, PrivScope.READ_ONLY)
+                                grants.value = AccessStore.allGranted(context)
+                                scanApps()
+                            }) { Text("Read-only") }
+                        }
+                    } else {
+                        Text(
+                            "Uses Shizuku's protocol, which Voltless doesn't support.",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                }
             }
 
             Spacer(Modifier.height(24.dp))
