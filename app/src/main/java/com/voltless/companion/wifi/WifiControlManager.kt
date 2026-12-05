@@ -181,7 +181,12 @@ class WifiControlManager(private val ctx: Context, private val prefs: Prefs, pri
         val candidates = if (expected != null) peers.filter { it.id.equals(expected, ignoreCase = true) }
         else peers.takeIf { it.size == 1 }.orEmpty()
         for (p in candidates) {
-            dial(p.host.hostAddress ?: continue, p.port, expected, DIAL_TIMEOUT_MS)?.let { return it }
+            val host = p.host.hostAddress ?: continue
+            // Two tries with a pause: right after the laptop wakes or switches network its first SYN is often lost.
+            repeat(DIAL_ATTEMPTS) { attempt ->
+                dial(host, p.port, expected, DIAL_TIMEOUT_MS)?.let { return it }
+                if (attempt < DIAL_ATTEMPTS - 1) delay(DIAL_RETRY_PAUSE_MS)
+            }
         }
         throw IOException(if (candidates.isEmpty()) "laptop not found on Wi-Fi" else "could not connect to the laptop over Wi-Fi")
     }
@@ -252,12 +257,26 @@ class WifiControlManager(private val ctx: Context, private val prefs: Prefs, pri
     /** The multicast lock is shared with the advertisement; only drop it when we are not advertising. */
     private fun releaseIfIdle() { if (registration == null) releaseMulticast() }
 
+    /** Resolves one NSD result. Android runs one resolve at a time, so "already active" (3) is retried after a pause. */
+    private suspend fun resolve(mgr: NsdManager, info: NsdServiceInfo): Peer? {
+        repeat(3) { attempt ->
+            var busy = false
+            val p = resolveOnce(mgr, info) { busy = it }
+            if (p != null || !busy) return p
+            delay(300L * (attempt + 1))
+        }
+        return null
+    }
+
     @Suppress("DEPRECATION")
-    private suspend fun resolve(mgr: NsdManager, info: NsdServiceInfo): Peer? =
+    private suspend fun resolveOnce(mgr: NsdManager, info: NsdServiceInfo, onBusy: (Boolean) -> Unit): Peer? =
         withTimeoutOrNull(RESOLVE_TIMEOUT_MS) {
             suspendCancellableCoroutine { cont ->
                 mgr.resolveService(info, object : NsdManager.ResolveListener {
-                    override fun onResolveFailed(i: NsdServiceInfo, code: Int) { if (cont.isActive) cont.resume(null) }
+                    override fun onResolveFailed(i: NsdServiceInfo, code: Int) {
+                        onBusy(code == NsdManager.FAILURE_ALREADY_ACTIVE)
+                        if (cont.isActive) cont.resume(null)
+                    }
                     override fun onServiceResolved(r: NsdServiceInfo) {
                         val attrs = r.attributes
                         val id = attrs["id"]?.toString(Charsets.UTF_8)
@@ -270,9 +289,13 @@ class WifiControlManager(private val ctx: Context, private val prefs: Prefs, pri
         }
 
     private companion object {
-        const val FAST_PATH_TIMEOUT_MS = 2_000L
-        const val DISCOVERY_TIMEOUT_MS = 4_000L
+        /** Last known endpoint: generous enough for a Wi-Fi radio waking from power save. */
+        const val FAST_PATH_TIMEOUT_MS = 3_000L
+        /** NSD browse; returns early the moment the registered laptop is found, so a long ceiling costs nothing. */
+        const val DISCOVERY_TIMEOUT_MS = 6_000L
         const val DIAL_TIMEOUT_MS = 6_000L
+        const val DIAL_ATTEMPTS = 2
+        const val DIAL_RETRY_PAUSE_MS = 700L
         const val RESOLVE_TIMEOUT_MS = 3_000L
     }
 }

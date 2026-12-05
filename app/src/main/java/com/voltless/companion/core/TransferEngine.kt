@@ -25,6 +25,8 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.Closeable
@@ -74,8 +76,12 @@ private class Session(val id: String) {
 }
 
 private const val ACCEPT_TIMEOUT_MS = 120_000L
-/** How long we wait for the laptop to reach us over a shared network before falling back to the hotspot. Must exceed the laptop's 4 s connect timeout. */
-private const val DIRECT_WAIT_MS = 8_000L
+/**
+ * How long we wait for the laptop to reach us over a shared network before falling back to the hotspot. Must exceed
+ * the laptop's shared-network retry window (7 s in controller.rs), so a slow first packet (Wi-Fi power save, ARP) is
+ * given time instead of immediately triggering a hotspot that may knock this phone off the very Wi-Fi it is on.
+ */
+private const val DIRECT_WAIT_MS = 12_000L
 private const val JOIN_WAIT_MS = 75_000L
 /** The laptop may need to join our hotspot before it can answer with `ReceiveReady`. */
 private const val READY_TIMEOUT_MS = 100_000L
@@ -103,6 +109,12 @@ class TransferEngine(
     @Volatile private var session: Session? = null
     /** The one persistent control channel to the laptop (whichever side opened it). */
     @Volatile private var active: ControlChannel? = null
+    /**
+     * Single-flight guard for opening a control link. When a transfer and a second request (or the laptop dialling in)
+     * overlap, the later one waits for the attempt already running and then reuses its channel, instead of starting a
+     * competing Wi-Fi discovery / Bluetooth dial.
+     */
+    private val linkMutex = Mutex()
     @Volatile private var decision: CompletableDeferred<Boolean>? = null
     private val rng = SecureRandom()
 
@@ -154,23 +166,27 @@ class TransferEngine(
      */
     private suspend fun obtainChannel(): ControlChannel {
         active?.let { if (!it.isClosed) return it }
-        // The phone never switches Wi-Fi on: it is the hotspot side. Wi-Fi is only tried if a LAN is already there.
-        val lan = Net.wifiClientAddress(ctx) != null || Net.hotspotAddress(ctx) != null
-        val viaWifi = if (!lan) null else try {
-            wifi.connect()
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.i("Voltless", "Wi-Fi control unavailable (${e.message}); falling back to Bluetooth")
-            null
+        return linkMutex.withLock {
+            // Someone else may have finished opening (or the laptop dialled in) while we waited for the lock.
+            active?.let { if (!it.isClosed) return@withLock it }
+            // The phone never switches Wi-Fi on: it is the hotspot side. Wi-Fi is only tried if a LAN is already there.
+            val lan = Net.wifiClientAddress(ctx) != null || Net.hotspotAddress(ctx) != null
+            val viaWifi = if (!lan) null else try {
+                wifi.connect()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.i("Voltless", "Wi-Fi control unavailable (${e.message}); falling back to Bluetooth")
+                null
+            }
+            val ch = viaWifi ?: run {
+                if (!bt.isEnabled) Radios.ensureBluetooth(ctx)
+                bt.connectAny()
+            }
+            active = ch
+            scope.launch { handleIncoming(ch) }
+            ch
         }
-        val ch = viaWifi ?: run {
-            if (!bt.isEnabled) Radios.ensureBluetooth(ctx)
-            bt.connectAny()
-        }
-        active = ch
-        scope.launch { handleIncoming(ch) }
-        return ch
     }
 
     // ------------------------------------------------------------------ Android -> Linux
@@ -216,9 +232,13 @@ class TransferEngine(
             inbox = inb
             s.check()
 
-            // A control link that had to come over Bluetooth means the laptop is not on our Wi-Fi network (it would
-            // have been found there first), so the hotspot is needed: start it now rather than after a round trip.
-            if (ctl.remote.transport == "bluetooth") startHotspot()
+            // A control link that came over Bluetooth only means the Wi-Fi control link could not be opened (mDNS can
+            // be slow or blocked); it does NOT prove the laptop is off our Wi-Fi network. Starting the hotspot here
+            // would often knock the phone off the very Wi-Fi both devices share, so only start it eagerly when we have
+            // no shared network to offer. Otherwise the request carries our Wi-Fi address as a hint: the laptop accepts
+            // it directly if it is on that subnet, or answers `hotspot-required` and the fallback below starts the
+            // hotspot, one round trip later.
+            if (ctl.remote.transport == "bluetooth" && wifiIp == null) startHotspot()
             if (hotspotJob != null) {
                 set(Phase.STARTING_HOTSPOT, true, meta.name, meta.size, "Starting hotspot…")
                 runCatching { ctl.send(ControlMsg.HotspotStarting(s.id)) } // laptop starts scanning right now

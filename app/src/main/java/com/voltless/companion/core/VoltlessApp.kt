@@ -37,6 +37,8 @@ object Core {
         hotspot = HotspotManager(app, prefs, scope)
         engine = TransferEngine(app, prefs, bt, wifi, hotspot, notifier, scope)
         clip = ClipManager(app, prefs, bt, scope)
+        // Clipboard syncs wait while a file transfer owns the radios, so the two never compete for Bluetooth/Wi-Fi.
+        clip.transferBusy = { engine.busy.value }
         bt.onIncoming = { engine.handleIncoming(it) }
         wifi.onIncoming = { engine.handleIncoming(it) }
         ShizukuBridge.init(app)

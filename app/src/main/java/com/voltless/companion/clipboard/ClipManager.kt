@@ -44,6 +44,7 @@ import java.nio.charset.CharacterCodingException
 import java.nio.charset.CodingErrorAction
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
 
 class ClipStatus(val text: String, val error: Boolean)
 
@@ -81,6 +82,13 @@ class ClipManager(
     @Volatile private var lastPrivTimestamp = 0L
 
     @Volatile private var backoffUntil = 0L
+    /** Set by Core: true while a file transfer owns the radios. Clipboard dials wait for it instead of competing. */
+    @Volatile var transferBusy: () -> Boolean = { false }
+    /** The newest clip that has not been handed to a live link yet. Only the newest matters, so one slot is enough. */
+    @Volatile private var pendingOut: OutItem? = null
+    private val retryScheduled = AtomicBoolean(false)
+    /** Consecutive failed dials; drives the growing back-off and the give-up point. */
+    @Volatile private var failures = 0
     /** Hash of the clip most recently sent or applied; stops echo loops. */
     @Volatile private var lastHash: String? = null
     @Volatile private var lastTimestamp = 0L
@@ -246,33 +254,82 @@ class ClipManager(
         scope.launch(Dispatchers.IO) { dispatch(payload, manual, toast) }
     }
 
-    private suspend fun dispatch(payload: ClipPayload, manual: Boolean, toast: Boolean) = sendLock.withLock {
+    /**
+     * Queues [payload] as the newest clip and tries to deliver it. A clip is never dropped just because the laptop was
+     * unreachable for a moment: it stays queued and is retried with a growing pause (see [scheduleRetry]), or is sent
+     * the instant a link comes up from either side.
+     */
+    private suspend fun dispatch(payload: ClipPayload, manual: Boolean, toast: Boolean) {
+        pendingOut = OutItem(payload, toast)
+        if (manual) failures = 0
+        flushPending(manual)
+    }
+
+    /** Hands the pending clip to a live link, dialling one (never more than one dial at a time) if there is none. */
+    private suspend fun flushPending(manual: Boolean): Unit = sendLock.withLock {
+        val queued = pendingOut ?: return@withLock
         var link = liveLink()
         if (link == null) {
-            // Automatic syncs stay quiet for a while after the laptop proved unreachable.
-            if (!manual && System.currentTimeMillis() < backoffUntil) return@withLock
+            // A file transfer is using the radios (Bluetooth control link, Wi-Fi/hotspot): wait for it rather than
+            // adding a competing Bluetooth dial. The clip stays queued.
+            if (transferBusy()) { scheduleRetry(TRANSFER_WAIT_MS); return@withLock }
+            // Automatic syncs stay quiet for a while after the laptop proved unreachable; a manual one always tries.
+            if (!manual && System.currentTimeMillis() < backoffUntil) { scheduleRetry(0); return@withLock }
             link = try {
                 dial()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                backoffUntil = System.currentTimeMillis() + 30_000
-                report(e.message ?: "Could not reach the laptop over Bluetooth.", true, toast)
+                failures++
+                backoffUntil = System.currentTimeMillis() + backoffFor(failures)
+                if (failures >= MAX_FAILURES) {
+                    pendingOut = null
+                    failures = 0
+                    report(e.message ?: "Could not reach the laptop over Bluetooth.", true, queued.toast)
+                } else {
+                    setStatus("Laptop not reachable yet, will retry…", true)
+                    scheduleRetry(0)
+                }
                 return@withLock
             }
         }
-        link.out.trySend(OutItem(payload, toast))
+        failures = 0
+        backoffUntil = 0L
+        // A newer clip may have replaced the one we started with while we were dialling: send the newest.
+        val toSend = pendingOut ?: return@withLock
+        pendingOut = null
+        link.out.trySend(toSend)
         Unit
+    }
+
+    private fun backoffFor(n: Int): Long = minOf(60_000L, 6_000L shl (n - 1).coerceIn(0, 4))
+
+    /** One retry timer at most; it fires after [minDelayMs] and never earlier than the current back-off allows. */
+    private fun scheduleRetry(minDelayMs: Long) {
+        if (pendingOut == null) return
+        if (!retryScheduled.compareAndSet(false, true)) return
+        scope.launch(Dispatchers.IO) {
+            delay(maxOf(minDelayMs, backoffUntil - System.currentTimeMillis(), 1_000L))
+            retryScheduled.set(false)
+            flushPending(manual = false)
+        }
     }
 
     private fun liveLink(): Link? = links.lastOrNull { it.authorized && !it.closed }
 
-    /** Opens a fresh RFCOMM link to the registered (else any plausible paired) laptop and waits for its Hello. */
+    /**
+     * Opens a fresh RFCOMM link to the registered laptop (only when none is registered: each plausible paired one) and
+     * waits for its Hello. The connect itself runs under [BtManager.exclusiveDial], so it never overlaps the file
+     * transfer's own Bluetooth dial; waiting for the Hello happens outside that lock.
+     */
     private suspend fun dial(): Link {
         if (!bt.hasPermission()) throw UserError("Bluetooth permission is required to sync the clipboard.")
         if (!bt.isEnabled) throw UserError("Bluetooth is turned off.")
-        val candidates = buildList {
-            bt.registeredDevice()?.let { add(it) }
+        val registered = bt.registeredDevice()
+        val candidates = if (registered != null && registered.bondState == BluetoothDevice.BOND_BONDED) {
+            listOf(registered) // a known laptop is the only one worth calling
+        } else buildList {
+            registered?.let { add(it) }
             bt.bondedDevices().forEach { d -> if (none { it.address == d.address }) add(d) }
         }
         if (candidates.isEmpty()) throw UserError("No paired laptop found. Pair this phone with the laptop first.")
@@ -280,23 +337,20 @@ class ClipManager(
         var last: String? = null
         for (device in candidates) {
             for (attempt in 0..1) {
-                runCatching { adapter?.cancelDiscovery() }
-                val sock = if (attempt == 1) device.createInsecureRfcommSocketToServiceRecord(uuid)
-                           else device.createRfcommSocketToServiceRecord(uuid)
+                var link: Link? = null
                 try {
-                    ioCancellable(onCancel = { sock.close() }) { sock.connect() }
-                    val link = Link(sock, device)
-                    scope.launch { runLink(link) }
-                    withTimeoutOrNull(10_000) { link.ready.await() }
+                    val opened = bt.exclusiveDial { openSocket(device, attempt) }
+                    link = opened
+                    withTimeoutOrNull(HELLO_TIMEOUT_MS) { opened.ready.await() }
                         ?: throw IOException("the laptop did not answer the clipboard handshake")
-                    return link
+                    return opened
                 } catch (e: CancellationException) {
-                    runCatching { sock.close() }
+                    link?.close()
                     throw e
                 } catch (e: Exception) {
                     last = e.message
-                    runCatching { sock.close() }
-                    if (attempt == 0) delay(800)
+                    link?.close()
+                    if (attempt == 0) delay(1_200)
                 }
             }
         }
@@ -304,6 +358,22 @@ class ClipManager(
             "Clipboard: could not reach ${candidates.first().name ?: "the laptop"} over Bluetooth " +
                 "(${last ?: "no response"}). Make sure Voltless is running on the laptop.",
         )
+    }
+
+    /** Connects one RFCOMM socket to the laptop's clipboard service and starts reading it. */
+    private suspend fun openSocket(device: BluetoothDevice, attempt: Int): Link {
+        runCatching { adapter?.cancelDiscovery() }
+        val sock = if (attempt == 1) device.createInsecureRfcommSocketToServiceRecord(uuid)
+                   else device.createRfcommSocketToServiceRecord(uuid)
+        try {
+            ioCancellable(onCancel = { sock.close() }) { sock.connect() }
+        } catch (e: Exception) {
+            runCatching { sock.close() }
+            throw e
+        }
+        val link = Link(sock, device)
+        scope.launch { runLink(link) }
+        return link
     }
 
     // ------------------------------------------------------------------ one link
@@ -453,11 +523,22 @@ class ClipManager(
             if (!link.authorized) {
                 val okAddr = prefs.deviceAddress.value?.equals(link.device.address, ignoreCase = true) == true
                 val okId = prefs.peerId.value?.equals(msg.deviceId, ignoreCase = true) == true
-                if (!okAddr && !okId) throw IOException("rejected a clipboard connection from an unregistered device")
+                if (!okAddr && !okId) {
+                    Log.w(TAG, "rejected clipboard link: ${link.device.address} / ${msg.deviceId} is not the registered laptop")
+                    setStatus("Clipboard: ignored a connection from a laptop that is not the registered one.", true)
+                    throw IOException("rejected a clipboard connection from an unregistered device")
+                }
                 if (msg.name.isNotBlank()) link.name = msg.name
+                // Learn the persistent ID of a laptop we only knew by Bluetooth address, so later checks match either way.
+                if (prefs.peerId.value == null) {
+                    runCatching { UUID.fromString(msg.deviceId).toString() }.getOrNull()
+                        ?.let { prefs.rememberPeer(it, link.name, null) }
+                }
                 link.authorized = true
                 link.ready.complete(Unit)
                 linkedTo.value = link.name
+                // The laptop dialled us while a clip was waiting: send it now.
+                if (pendingOut != null) scope.launch(Dispatchers.IO) { flushPending(manual = true) }
             }
             incoming
         }
@@ -562,6 +643,12 @@ class ClipManager(
 
     private companion object {
         const val TAG = "VoltlessClip"
+        /** How long a freshly opened clipboard link may take to say Hello. */
+        const val HELLO_TIMEOUT_MS = 10_000L
+        /** Poll interval while a file transfer owns the radios and a clip is waiting. */
+        const val TRANSFER_WAIT_MS = 3_000L
+        /** Failed dials in a row before a queued clip is given up on (back-off 6, 12, 24, 48 s in between). */
+        const val MAX_FAILURES = 5
         /** How often to poll the privileged clipboard reader while sync is on and it's ready. Cheap: a single short
          * binder call returning at most a small JSON string, so sub-second polling is fine. */
         const val PRIV_POLL_MS = 700L

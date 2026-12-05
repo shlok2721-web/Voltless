@@ -22,11 +22,15 @@ import com.voltless.companion.protocol.Wire
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import java.io.IOException
 import java.util.UUID
 
@@ -186,8 +190,26 @@ class BtManager(private val ctx: Context, private val prefs: Prefs, private val 
         listening.value = false
     }
 
-    /** Opens a fresh RFCOMM channel to the registered device (with retries). */
-    suspend fun connect(device: BluetoothDevice): ControlChannel {
+    /**
+     * Serialises every outgoing RFCOMM connect (file-transfer control link AND clipboard link). Android's Bluetooth stack
+     * runs one SDP lookup / RFCOMM connect at a time: a second one started while the first is in flight makes both fail
+     * ("read failed, socket might closed") or stall. After each dial we hold the lock for a short settle time so the
+     * stack and the radio (which Wi-Fi shares on most phones) are quiet before the next request goes out.
+     */
+    private val dialLock = Mutex()
+
+    suspend fun <T> exclusiveDial(block: suspend () -> T): T = dialLock.withLock {
+        try {
+            block()
+        } finally {
+            withContext(NonCancellable) { delay(DIAL_SETTLE_MS) }
+        }
+    }
+
+    /** Opens a fresh RFCOMM channel to the registered device (with retries). One dial at a time (see [exclusiveDial]). */
+    suspend fun connect(device: BluetoothDevice): ControlChannel = exclusiveDial { connectLocked(device) }
+
+    private suspend fun connectLocked(device: BluetoothDevice): ControlChannel {
         if (!hasPermission()) throw UserError("Bluetooth permission is required.")
         if (!isEnabled) throw UserError("Bluetooth is turned off.")
         if (device.bondState != BluetoothDevice.BOND_BONDED) throw UserError("The laptop is no longer paired. Pair it again in Bluetooth settings.")
@@ -213,7 +235,8 @@ class BtManager(private val ctx: Context, private val prefs: Prefs, private val 
             } catch (e: IOException) {
                 last = e.message
                 runCatching { sock.close() }
-                if (attempt < 2) delay(1000L * (attempt + 1))
+                // Growing pause (1.5 s, then 3 s) instead of hammering a stack that has just refused us.
+                if (attempt < 2) delay(1500L * (attempt + 1))
             }
         }
         throw UserError("Could not reach ${device.name ?: "the laptop"} over Bluetooth (${last ?: "no response"}). Make sure Voltless is running on the laptop.")
@@ -222,10 +245,15 @@ class BtManager(private val ctx: Context, private val prefs: Prefs, private val 
     /**
      * Connects to the registered laptop, or - when none is registered (Wi-Fi-first setups never pick one) - to each
      * bonded device that plausibly is the laptop, Voltless-advertising ones first, until one answers as Voltless.
+     * A registered, still-bonded laptop is the only device ever dialled: trying every other bonded phone/computer
+     * after it just multiplies the Bluetooth traffic.
      */
     suspend fun connectAny(): ControlChannel {
-        val list = buildList {
-            registeredDevice()?.let { add(it) }
+        val registered = registeredDevice()
+        val list = if (registered != null && registered.bondState == BluetoothDevice.BOND_BONDED) {
+            listOf(registered)
+        } else buildList {
+            registered?.let { add(it) }
             bondedDevices().forEach { d -> if (none { it.address == d.address }) add(d) }
         }
         if (list.isEmpty()) throw UserError("No paired laptop found. Pair this phone with the laptop in Bluetooth settings.")
@@ -234,5 +262,10 @@ class BtManager(private val ctx: Context, private val prefs: Prefs, private val 
             try { return connect(d) } catch (e: CancellationException) { throw e } catch (e: Exception) { last = e }
         }
         throw last ?: UserError("Could not reach the laptop over Bluetooth.")
+    }
+
+    private companion object {
+        /** Quiet time after every outgoing RFCOMM dial before the next one may start. */
+        const val DIAL_SETTLE_MS = 400L
     }
 }
