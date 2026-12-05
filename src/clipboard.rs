@@ -650,7 +650,9 @@ fn spawn_dial(adapter: &Adapter, hub_tx: &mpsc::UnboundedSender<HubMsg>) {
 /// file-transfer control channel, so the two never page the phone at once.
 async fn dial(adapter: &Adapter) -> Result<Option<RfcommStream>> {
     let addr = known_phone_address().await.ok_or_else(|| {
-        anyhow!("no phone registered yet (connect once over Wi-Fi or Bluetooth from the main window)")
+        anyhow!(
+            "no phone registered yet (connect once over Wi-Fi or Bluetooth from the main window)"
+        )
     })?;
     crate::bluetooth::ensure_adapter_powered(adapter).await?;
     let device = adapter
