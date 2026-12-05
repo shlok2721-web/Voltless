@@ -155,6 +155,7 @@ async fn is_plausible_phone(device: &Device) -> bool {
     }
 }
 
+
 /// Powers `adapter` on if it isn't already, then verifies it actually took
 /// effect -- BlueZ's `set_powered` can succeed at the D-Bus call level while
 /// the underlying radio is still coming up. Shared by the control channel
@@ -239,13 +240,18 @@ pub async fn find_rfcomm_channels_for(addr: Address, uuid: Uuid) -> Result<Vec<u
     // Within the record: UUID16 0x0003 (RFCOMM) followed by uint8 channel.
     let mut channels = Vec::new();
     for w in data.windows(5) {
-        if w[0] == 0x19 && w[1] == 0x00 && w[2] == 0x03 && w[3] == 0x08 && !channels.contains(&w[4])
+        if w[0] == 0x19
+            && w[1] == 0x00
+            && w[2] == 0x03
+            && w[3] == 0x08
+            && !channels.contains(&w[4])
         {
             channels.push(w[4]);
         }
     }
     Ok(channels)
 }
+
 
 impl BtControl {
     pub async fn new() -> Result<Self> {

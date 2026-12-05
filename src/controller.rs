@@ -597,7 +597,9 @@ async fn ensure_link_any(
     let _ = ui_tx.send(UiEvent::Status(format!(
         "{wifi_note}; connecting over Bluetooth..."
     )));
-    let (ch, peer) = bt_link(bt, addr, me, ui_tx).await?;
+    let (ch, peer) = bt_link(bt, addr, me, ui_tx)
+        .await
+        .map_err(|e| anyhow!("{wifi_note}; {e}"))?;
     record_peer(&peer, "bluetooth", None, device_id, device_addr).await;
     if device_addr.is_none() {
         *device_addr = Some(addr);

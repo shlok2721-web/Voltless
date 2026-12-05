@@ -279,7 +279,10 @@ fn skip_or_err(auto: bool, message: String) -> Result<Option<ClipPayload>, Strin
 
 /// `Ok(None)`: nothing to send (empty, or deliberately skipped).
 /// `Err`: something the user should be told, e.g. too large.
-async fn read_local(clipboard: &gdk::Clipboard, auto: bool) -> Result<Option<ClipPayload>, String> {
+async fn read_local(
+    clipboard: &gdk::Clipboard,
+    auto: bool,
+) -> Result<Option<ClipPayload>, String> {
     let formats = clipboard.formats();
     if auto && formats.contain_mime_type("x-kde-passwordManagerHint") {
         return Ok(None);
