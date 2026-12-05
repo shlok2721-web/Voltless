@@ -502,7 +502,8 @@ fn main() -> glib::ExitCode {
     // `--background` (or `--hidden`/`--daemon`): the backend only, with no GTK
     // at all (see daemon.rs). This is what autostart runs, and what the window
     // hands over to when it is closed.
-    let background = std::env::args().any(|a| a == "--background" || a == "--hidden" || a == "--daemon");
+    let background =
+        std::env::args().any(|a| a == "--background" || a == "--hidden" || a == "--daemon");
     if background {
         return if daemon::run() == 0 {
             glib::ExitCode::SUCCESS

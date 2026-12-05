@@ -137,7 +137,8 @@ fn on_path(bin: &str) -> bool {
 /// Which tool reads and writes the clipboard, and whether it can push change
 /// notifications (`true`) or has to be polled (`false`).
 async fn pick_backend() -> Option<(Tool, bool)> {
-    let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some() && on_path("wl-paste") && on_path("wl-copy");
+    let wayland =
+        std::env::var_os("WAYLAND_DISPLAY").is_some() && on_path("wl-paste") && on_path("wl-copy");
     let x11 = std::env::var_os("DISPLAY").is_some() && on_path("xclip");
 
     if wayland {
@@ -185,7 +186,10 @@ async fn capture(cmd: &str, args: &[&str], limit: usize) -> Option<Vec<u8>> {
     let mut stdout = child.stdout.take()?;
     let mut buf: Vec<u8> = Vec::new();
     let read = tokio::time::timeout(TOOL_TIMEOUT, async {
-        (&mut stdout).take(limit as u64 + 1).read_to_end(&mut buf).await
+        (&mut stdout)
+            .take(limit as u64 + 1)
+            .read_to_end(&mut buf)
+            .await
     })
     .await;
     if !matches!(read, Ok(Ok(_))) {
@@ -206,7 +210,14 @@ async fn capture(cmd: &str, args: &[&str], limit: usize) -> Option<Vec<u8>> {
 async fn targets(tool: Tool) -> Vec<String> {
     let out = match tool {
         Tool::Wl => capture("wl-paste", &["--list-types"], 8192).await,
-        Tool::X => capture("xclip", &["-selection", "clipboard", "-o", "-t", "TARGETS"], 8192).await,
+        Tool::X => {
+            capture(
+                "xclip",
+                &["-selection", "clipboard", "-o", "-t", "TARGETS"],
+                8192,
+            )
+            .await
+        }
     };
     out.map(|bytes| {
         String::from_utf8_lossy(&bytes)
@@ -221,7 +232,14 @@ async fn targets(tool: Tool) -> Vec<String> {
 async fn fetch(tool: Tool, mime: &str, limit: usize) -> Option<Vec<u8>> {
     match tool {
         Tool::Wl => capture("wl-paste", &["--no-newline", "--type", mime], limit).await,
-        Tool::X => capture("xclip", &["-selection", "clipboard", "-o", "-t", mime], limit).await,
+        Tool::X => {
+            capture(
+                "xclip",
+                &["-selection", "clipboard", "-o", "-t", mime],
+                limit,
+            )
+            .await
+        }
     }
 }
 
@@ -295,7 +313,12 @@ async fn read_local(tool: Tool, auto: bool) -> Result<Option<ClipPayload>, Strin
     }
 
     // 2. Text.
-    for ty in ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "STRING"] {
+    for ty in [
+        "text/plain;charset=utf-8",
+        "UTF8_STRING",
+        "text/plain",
+        "STRING",
+    ] {
         if !has(ty) {
             continue;
         }
@@ -491,7 +514,10 @@ impl Bridge {
         self.last_hash = Some(payload.sha256.clone());
         self.ignore_until = Some(Instant::now() + ECHO_WINDOW);
         if store(self.tool, &mime, &payload.data).await {
-            eprintln!("airdrop-lan: received {} from the phone", payload.describe());
+            eprintln!(
+                "airdrop-lan: received {} from the phone",
+                payload.describe()
+            );
         } else {
             eprintln!("airdrop-lan: could not write the received clip to the clipboard");
         }

@@ -126,10 +126,7 @@ pub fn serve(me: Role) -> bool {
                         continue;
                     }
                 }
-                let asker = line
-                    .trim()
-                    .strip_prefix("hello ")
-                    .and_then(Role::from_word);
+                let asker = line.trim().strip_prefix("hello ").and_then(Role::from_word);
                 match (me, asker) {
                     (Role::Daemon, Some(Role::Gui)) => {
                         // The GUI is starting: give way.
