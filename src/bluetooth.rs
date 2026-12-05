@@ -22,8 +22,56 @@ use anyhow::{anyhow, Context, Result};
 use bluer::rfcomm::{Profile, ProfileHandle, Stream as RfcommStream};
 use bluer::{Adapter, Address, Device, Session};
 use futures::StreamExt;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::Duration;
 use uuid::Uuid;
+
+/// Serialises every *outgoing* Bluetooth connect on this laptop: the control
+/// channel (profile connect, SDP lookup, raw RFCOMM probes) and the clipboard
+/// channel (`clipboard.rs`) both go through it. BlueZ and the controller handle
+/// one connect/SDP per device at a time -- a second one started meanwhile fails
+/// with "InProgress"/"Operation already in progress" or stalls both -- and on a
+/// combo Wi-Fi/Bluetooth card (the usual laptop chip) paging the phone also
+/// steals air time from Wi-Fi. The clipboard and a file transfer used to dial
+/// at the same moment; now whoever is second waits its turn.
+static BT_DIAL_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Quiet time kept after each dial before the next one may start.
+const BT_SETTLE: Duration = Duration::from_millis(400);
+
+/// Runs `fut` while holding the global Bluetooth dial lock, then keeps the lock
+/// for [`BT_SETTLE`]. Never call this from inside another `with_bt_dial` (the
+/// lock is not re-entrant).
+pub async fn with_bt_dial<T, F: std::future::Future<Output = T>>(fut: F) -> T {
+    let _guard = BT_DIAL_LOCK.lock().await;
+    let out = fut.await;
+    tokio::time::sleep(BT_SETTLE).await;
+    out
+}
+
+/// True while a file transfer (either direction) is running. The clipboard
+/// backend waits instead of dialling Bluetooth in the middle of one.
+pub static TRANSFER_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Marks a transfer as running for as long as it is alive.
+pub struct TransferGuard;
+
+impl TransferGuard {
+    pub fn new() -> Self {
+        TRANSFER_ACTIVE.store(true, Ordering::SeqCst);
+        TransferGuard
+    }
+}
+
+impl Drop for TransferGuard {
+    fn drop(&mut self) {
+        TRANSFER_ACTIVE.store(false, Ordering::SeqCst);
+    }
+}
+
+/// RFCOMM channel the phone's control service last answered on (0 = unknown).
+/// Tried first by the direct-connect fallback so it never has to probe blindly.
+pub static LAST_CONTROL_CHANNEL: AtomicU8 = AtomicU8::new(0);
 
 /// How long `connect` waits for BlueZ to hand over the RFCOMM socket after
 /// `connect_profile` succeeded.
@@ -385,8 +433,14 @@ impl BtControl {
     /// `addr`, then receive the resulting stream from the profile handle.
     /// Fails fast, without attempting a connection, if `addr` isn't bonded
     /// -- we only ever talk to the one registered, paired phone.
+    ///
+    /// Runs under the global dial lock ([`with_bt_dial`]).
     pub async fn connect(&mut self, addr: Address) -> Result<RfcommStream> {
         self.ensure_powered().await?;
+        with_bt_dial(self.connect_locked(addr)).await
+    }
+
+    async fn connect_locked(&mut self, addr: Address) -> Result<RfcommStream> {
         let device = self.device(addr)?;
         if !device.is_paired().await.unwrap_or(false) {
             return Err(anyhow!(
@@ -404,10 +458,12 @@ impl BtControl {
             ));
         }
         if !device.is_connected().await.unwrap_or(false) {
-            tokio::time::timeout(Duration::from_secs(15), device.connect())
-                .await
-                .map_err(|_| anyhow!("timed out connecting to {addr}"))?
-                .with_context(|| format!("failed to establish a Bluetooth link to {addr}"))?;
+            // Best effort only. `Device.Connect` tries every profile the phone
+            // offers and often answers "profile unavailable" for a phone that
+            // only has our custom service; `connect_profile` below (and the
+            // raw RFCOMM fallback) bring the link up by themselves, so a
+            // failure here must not abort the attempt.
+            let _ = tokio::time::timeout(Duration::from_secs(8), device.connect()).await;
         }
         tokio::time::timeout(
             Duration::from_secs(12),
@@ -431,10 +487,15 @@ impl BtControl {
         self.ensure_powered().await?;
         let device = self.device(addr)?;
         if !device.is_connected().await.unwrap_or(false) {
-            tokio::time::timeout(Duration::from_secs(15), device.connect())
-                .await
-                .map_err(|_| anyhow!("timed out connecting to {addr}"))?
-                .with_context(|| format!("failed to establish a Bluetooth link to {addr}"))?;
+            with_bt_dial(async {
+                match tokio::time::timeout(Duration::from_secs(10), device.connect()).await {
+                    Err(_) => Err(anyhow!("timed out connecting to {addr}")),
+                    Ok(Err(e)) => Err(anyhow::Error::new(e)
+                        .context(format!("failed to establish a Bluetooth link to {addr}"))),
+                    Ok(Ok(())) => Ok(()),
+                }
+            })
+            .await?;
         }
         Ok(())
     }
@@ -445,7 +506,7 @@ impl BtControl {
     /// reachable but is NOT advertising the Voltless service (the app's
     /// Bluetooth listener isn't running).
     pub async fn find_rfcomm_channels(&self, addr: Address) -> Result<Vec<u8>> {
-        find_rfcomm_channels_for(addr, CONTROL_UUID).await
+        with_bt_dial(find_rfcomm_channels_for(addr, CONTROL_UUID)).await
     }
 
     /// Opens a raw RFCOMM socket straight to `addr` on `channel`, exactly
@@ -455,10 +516,15 @@ impl BtControl {
     /// caller must verify what answered with the Hello handshake.
     pub async fn connect_direct(&self, addr: Address, channel: u8) -> Result<RfcommStream> {
         let sa = bluer::rfcomm::SocketAddr::new(addr, channel);
-        tokio::time::timeout(Duration::from_secs(5), RfcommStream::connect(sa))
-            .await
-            .map_err(|_| anyhow!("RFCOMM channel {channel} timed out"))?
-            .with_context(|| format!("RFCOMM channel {channel} refused"))
+        with_bt_dial(async {
+            match tokio::time::timeout(Duration::from_secs(5), RfcommStream::connect(sa)).await {
+                Err(_) => Err(anyhow!("RFCOMM channel {channel} timed out")),
+                Ok(Err(e)) => Err(anyhow::Error::new(e)
+                    .context(format!("RFCOMM channel {channel} refused"))),
+                Ok(Ok(stream)) => Ok(stream),
+            }
+        })
+        .await
     }
 
     /// Block until any paired device connects to our control profile.

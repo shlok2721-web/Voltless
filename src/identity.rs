@@ -175,6 +175,21 @@ pub fn remember(
     save_registry(&reg)
 }
 
+/// Stores the Bluetooth address a known device was reached on (or dialled us
+/// from). Unlike the keyring entry this needs no Secret Service daemon, so the
+/// clipboard channel can always find the phone. No-op for an unknown device or
+/// an unchanged address.
+pub fn set_bt_address(device_id: Uuid, bt_address: &str) -> Result<()> {
+    let mut reg = load_registry();
+    if let Some(entry) = reg.devices.get_mut(&device_id) {
+        if entry.bt_address.as_deref() != Some(bt_address) {
+            entry.bt_address = Some(bt_address.to_string());
+            save_registry(&reg)?;
+        }
+    }
+    Ok(())
+}
+
 /// Forgets every known device (mirrors `keyring::forget_device`, called
 /// together with it).
 pub fn forget_all() -> Result<()> {

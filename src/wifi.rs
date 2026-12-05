@@ -177,6 +177,12 @@ pub async fn current_status() -> Result<WifiStatus> {
             "list",
             "ifname",
             &iface,
+            // Read NetworkManager's cached scan results. Without this nmcli
+            // may trigger a fresh scan on every status check, and a scan makes
+            // the radio leave the connected channel (dropped packets, slow
+            // mDNS/TCP) -- worst while Bluetooth is busy on the same chip.
+            "--rescan",
+            "no",
         ])
         .output()
         .await
@@ -289,6 +295,7 @@ pub async fn connect_to_hotspot(ssid: &str, password: Option<&str>) -> Result<bo
     let _scan = ScanBurst::start();
     let iface = wifi_iface().await;
     let mut created = false;
+    let mut round: u32 = 0;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
     let mut last_err = String::from("no attempt made");
     loop {
@@ -366,7 +373,13 @@ pub async fn connect_to_hotspot(ssid: &str, password: Option<&str>) -> Result<bo
                 "nmcli could not join hotspot '{ssid}' ({last_err})"
             ));
         }
-        tokio::time::sleep(Duration::from_millis(800)).await;
+        // Growing pause between whole join rounds (each already waited on
+        // NetworkManager for up to ~12 s): 1.5 s, 2.5 s, 3.5 s ... capped at
+        // 5 s. A fixed 800 ms made a not-yet-visible hotspot trigger several
+        // nmcli commands per second.
+        round += 1;
+        let pause = (500 + 1000 * u64::from(round)).min(5000);
+        tokio::time::sleep(Duration::from_millis(pause)).await;
     }
 }
 
@@ -390,12 +403,20 @@ pub struct ScanBurst(tokio::task::JoinHandle<()>);
 impl ScanBurst {
     pub fn start() -> Self {
         Self(tokio::spawn(async {
-            for _ in 0..50 {
+            // NetworkManager refuses a scan that follows another too closely
+            // ("Scanning not allowed immediately following previous scan"), so
+            // asking every 1.2 s mostly produced errors and constant radio
+            // churn. One request now, a second shortly after (the phone's AP is
+            // just coming up), then a relaxed rhythm for about a minute.
+            for i in 0..14u32 {
                 let _ = Command::new("nmcli")
                     .args(["device", "wifi", "rescan"])
+                    .stderr(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
                     .status()
                     .await;
-                tokio::time::sleep(Duration::from_millis(1200)).await;
+                let pause = if i == 0 { 2500 } else { 4500 };
+                tokio::time::sleep(Duration::from_millis(pause)).await;
             }
         }))
     }
@@ -421,7 +442,9 @@ pub async fn wait_until_connected(timeout: Duration) -> Result<WifiStatus> {
                 "timed out waiting for an IP address from the hotspot"
             ));
         }
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        // Each status check runs several nmcli commands; once a second is
+        // plenty to notice a fresh DHCP lease.
+        tokio::time::sleep(Duration::from_millis(1000)).await;
     }
 }
 

@@ -70,14 +70,32 @@ const PHONE_CONNECT_TIMEOUT: Duration = Duration::from_secs(90);
 /// Priority 1 is Wi-Fi (see module docs for `ensure_link_any`). How long we
 /// try the registered device's last-known endpoint directly before falling
 /// back to a full mDNS discovery pass.
-const WIFI_FAST_PATH_TIMEOUT: Duration = Duration::from_secs(2);
+const WIFI_FAST_PATH_TIMEOUT: Duration = Duration::from_secs(3);
 /// How long a full mDNS discovery pass is allowed to take before we give up
-/// on Wi-Fi for this attempt and fall back to Bluetooth (Priority 2).
-const WIFI_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(4);
+/// on Wi-Fi for this attempt and fall back to Bluetooth (Priority 2). The
+/// pass ends the moment the registered phone answers, so a generous ceiling
+/// costs nothing when the phone is there, and gives a slow responder (phone
+/// radio asleep, multicast filtered by power save) a fair chance.
+const WIFI_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(6);
 
-/// Upper bound for one complete Wi-Fi dial: TCP connect plus the
-/// `Hello`/`HelloAck` exchange, against a peer found by mDNS discovery.
-const WIFI_DIAL_TIMEOUT: Duration = Duration::from_secs(9);
+/// Upper bound for one complete Wi-Fi dial to a single address: TCP connect
+/// plus the `Hello`/`HelloAck` exchange, against a peer found by mDNS.
+const WIFI_DIAL_TIMEOUT: Duration = Duration::from_secs(6);
+
+/// Ceiling for dialling all addresses a discovered phone advertised (two
+/// rounds, 700 ms apart), so a phone with several interfaces cannot make the
+/// Wi-Fi attempt drag on before Bluetooth gets its turn.
+const WIFI_DIAL_TOTAL: Duration = Duration::from_secs(14);
+
+/// How long we keep retrying the phone's shared-network endpoint before
+/// concluding it is not reachable that way. Must stay below the phone's
+/// `DIRECT_WAIT_MS` (12 s): one 4 s attempt was too brittle, because the first
+/// packet to a phone whose Wi-Fi radio is in power save is often lost.
+const SHARED_NET_CONNECT_WINDOW: Duration = Duration::from_secs(7);
+
+/// Highest RFCOMM channel probed blindly when the phone's SDP server cannot be
+/// asked (it used to be 30, which hammered the phone with connections).
+const PROBE_MAX_CHANNEL: u8 = 12;
 
 /// Message used for every user-initiated cancellation, so it can be told
 /// apart from a real failure.
@@ -333,7 +351,7 @@ pub async fn run_controller(
                             Ok(peer) => {
                                 record_peer(&peer, "bluetooth", None, &mut device_id, &mut device_addr).await;
                                 if let Some(a) = peer_bt {
-                                    adopt_bt_addr(a, &peer.name, &mut device_addr).await;
+                                    adopt_bt_addr(a, &peer.name, peer.device_id, &mut device_addr).await;
                                 }
                                 link = Some(ch);
                                 let _ = ui_tx.send(UiEvent::DeviceStatus("Connected (Bluetooth)".into()));
@@ -601,6 +619,7 @@ async fn ensure_link_any(
         .await
         .map_err(|e| anyhow!("{wifi_note}; {e}"))?;
     record_peer(&peer, "bluetooth", None, device_id, device_addr).await;
+    let _ = identity::set_bt_address(peer.device_id, &addr.to_string());
     if device_addr.is_none() {
         *device_addr = Some(addr);
     }
@@ -644,7 +663,8 @@ async fn bt_link(
         let _ = ui_tx.send(UiEvent::Status(
             "Bluetooth profile connect failed; trying direct RFCOMM...".into(),
         ));
-        match bt_direct_link(bt, addr, me, ui_tx).await {
+        // Blind channel probing is a last resort: only on the second round.
+        match bt_direct_link(bt, addr, me, ui_tx, attempt > 0).await {
             Ok(r) => return Ok(r),
             Err(e) => errors.push(format!("direct: {e}")),
         }
@@ -653,41 +673,62 @@ async fn bt_link(
     Err(anyhow!("Bluetooth failed ({})", errors.join("; ")))
 }
 
-/// Direct RFCOMM: first the channel(s) the phone's SDP names, then every
-/// other channel 1..=30. Each is checked with the Hello handshake, which
+/// Direct RFCOMM: the channel(s) the phone's SDP names, then the channel that
+/// worked last time. Only when the phone's SDP server could not be asked at all
+/// (and `allow_probe` is set) are a few low channels tried blindly, never the
+/// clipboard service's channel. Each is checked with the Hello handshake, which
 /// gives up quickly on channels that belong to other services.
 async fn bt_direct_link(
     bt: &BtControl,
     addr: Address,
     me: &SelfIdentity,
     ui_tx: &mpsc::UnboundedSender<UiEvent>,
+    allow_probe: bool,
 ) -> Result<(ControlChannel, PeerIdentity)> {
     // Best effort only: the SDP query below brings the link up by itself.
     let _ = bt.ensure_acl(addr).await;
+    let mut sdp_answered = false;
     let mut order: Vec<u8> = match bt.find_rfcomm_channels(addr).await {
         Ok(c) if !c.is_empty() => {
+            sdp_answered = true;
             let _ = ui_tx.send(UiEvent::Status(format!(
                 "Phone advertises Voltless on RFCOMM channel(s) {c:?}"
             )));
             c
         }
         Ok(_) => {
+            sdp_answered = true;
             let _ = ui_tx.send(UiEvent::Status(
-                "Phone does not advertise Voltless over SDP; probing RFCOMM channels (is the Voltless app running on the phone?)".into(),
+                "Phone does not advertise Voltless over SDP (is the Voltless app running on the phone?)".into(),
             ));
             Vec::new()
         }
         Err(e) => {
-            let _ = ui_tx.send(UiEvent::Status(format!(
-                "SDP lookup failed ({e}); probing RFCOMM channels"
-            )));
+            let _ = ui_tx.send(UiEvent::Status(format!("SDP lookup failed ({e})")));
             Vec::new()
         }
     };
     let advertised = order.len();
-    for ch in 1..=30u8 {
-        if !order.contains(&ch) {
-            order.push(ch);
+    let last_good = crate::bluetooth::LAST_CONTROL_CHANNEL.load(std::sync::atomic::Ordering::Relaxed);
+    if last_good != 0 && !order.contains(&last_good) {
+        order.push(last_good);
+    }
+    if advertised == 0 && allow_probe {
+        // Never poke the clipboard service's channel with a control Hello.
+        let clip = crate::bluetooth::with_bt_dial(crate::bluetooth::find_rfcomm_channels_for(
+            addr,
+            crate::clipboard::CLIP_UUID,
+        ))
+        .await
+        .unwrap_or_default();
+        let _ = ui_tx.send(UiEvent::Status(format!(
+            "Probing RFCOMM channels 1..={PROBE_MAX_CHANNEL}{}",
+            if sdp_answered { " (SDP reported none)" } else { "" }
+        )));
+        for ch in 1..=PROBE_MAX_CHANNEL {
+            if !order.contains(&ch) && !clip.contains(&ch) {
+                order.push(ch);
+            }
         }
     }
     let mut last = anyhow!("no RFCOMM channel on {addr} answered as Voltless");
@@ -710,6 +751,8 @@ async fn bt_direct_link(
         };
         match tokio::time::timeout(limit, bluetooth_handshake(&mut ch, me)).await {
             Ok(Ok(peer)) => {
+                crate::bluetooth::LAST_CONTROL_CHANNEL
+                    .store(channel, std::sync::atomic::Ordering::Relaxed);
                 let _ = ui_tx.send(UiEvent::Status(format!(
                     "Connected over Bluetooth (RFCOMM channel {channel})"
                 )));
@@ -719,14 +762,22 @@ async fn bt_direct_link(
             Err(_) => last = anyhow!("channel {channel}: no answer"),
         }
         drop(ch);
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
     }
     Err(last)
 }
 
 /// Keeps the stored Bluetooth address in line with the address the
 /// handshake-verified phone actually connected from.
-async fn adopt_bt_addr(actual: Address, name: &str, device_addr: &mut Option<Address>) {
+async fn adopt_bt_addr(
+    actual: Address,
+    name: &str,
+    peer_id: Uuid,
+    device_addr: &mut Option<Address>,
+) {
+    // Also kept in the identity registry, so the clipboard channel can find the
+    // phone without depending on the (sometimes locked) Secret Service keyring.
+    let _ = identity::set_bt_address(peer_id, &actual.to_string());
     if *device_addr == Some(actual) {
         return;
     }
@@ -797,19 +848,51 @@ async fn wifi_dial(
     .map_err(|_| anyhow!("timed out reaching {ep}"))?
 }
 
-/// Tries each advertised address of a discovered peer (IPv4 first).
+/// Tries each advertised address of a discovered peer (IPv4 first), twice,
+/// within an overall ceiling. Link-local and loopback addresses are skipped
+/// unless nothing else was advertised.
 async fn dial_peer(
     peer: &discovery::DiscoveredPeer,
     me: &SelfIdentity,
     expected: Option<Uuid>,
 ) -> Result<(ControlChannel, PeerIdentity, SocketAddr)> {
-    let mut addrs = wifi_control::candidate_addrs(&peer.addrs, peer.port);
+    let all = wifi_control::candidate_addrs(&peer.addrs, peer.port);
+    let mut addrs: Vec<SocketAddr> = all
+        .iter()
+        .copied()
+        .filter(|a| match a.ip() {
+            std::net::IpAddr::V4(v4) => !v4.is_link_local() && !v4.is_loopback(),
+            std::net::IpAddr::V6(v6) => !v6.is_loopback() && (v6.segments()[0] & 0xffc0) != 0xfe80,
+        })
+        .collect();
+    if addrs.is_empty() {
+        addrs = all;
+    }
     addrs.sort_by_key(|a| !a.is_ipv4());
-    let mut last_err = anyhow!("{} advertised no addresses", peer.name);
-    for ep in addrs {
-        match wifi_dial(ep, me, expected, WIFI_DIAL_TIMEOUT).await {
-            Ok(r) => return Ok(r),
-            Err(e) => last_err = e,
+    addrs.truncate(4);
+    if addrs.is_empty() {
+        return Err(anyhow!("{} advertised no addresses", peer.name));
+    }
+    tokio::time::timeout(WIFI_DIAL_TOTAL, dial_addrs(&addrs, me, expected))
+        .await
+        .map_err(|_| anyhow!("timed out reaching {}", peer.name))?
+}
+
+async fn dial_addrs(
+    addrs: &[SocketAddr],
+    me: &SelfIdentity,
+    expected: Option<Uuid>,
+) -> Result<(ControlChannel, PeerIdentity, SocketAddr)> {
+    let mut last_err = anyhow!("no address to dial");
+    for round in 0..2 {
+        for ep in addrs {
+            match wifi_dial(*ep, me, expected, WIFI_DIAL_TIMEOUT).await {
+                Ok(r) => return Ok(r),
+                Err(e) => last_err = e,
+            }
+        }
+        if round == 0 {
+            tokio::time::sleep(Duration::from_millis(700)).await;
         }
     }
     Err(last_err)
@@ -1406,7 +1489,11 @@ async fn connect_to_phone(
                 };
                 if try_direct {
                     let _ = ui_tx.send(UiEvent::Status("Connecting to the phone...".into()));
-                    if let Some(stream) = try_connect(&endpoint, CONNECT_TIMEOUT, cancel_rx).await?
+                    // Retry for a few seconds instead of one 4 s shot: the first packets to a
+                    // phone on the same Wi-Fi are often lost while its radio wakes up, and giving
+                    // up here makes the phone start a hotspot it did not need.
+                    if let Some(stream) =
+                        connect_with_retries(&endpoint, SHARED_NET_CONNECT_WINDOW, cancel_rx).await?
                     {
                         return Ok(stream);
                     }
@@ -1495,6 +1582,7 @@ async fn do_send(
     ui_tx: &mpsc::UnboundedSender<UiEvent>,
     mut cancel_rx: watch::Receiver<bool>,
 ) -> Result<()> {
+    let _busy = crate::bluetooth::TransferGuard::new();
     let session_id = uuid::Uuid::new_v4().to_string();
     let mut guard = NetGuard::default();
     let result = send_session(ctrl, path, &session_id, ui_tx, &mut cancel_rx, &mut guard).await;
@@ -1638,6 +1726,7 @@ async fn handle_receive_request(
             "handle_receive_request called with a non-ReceiveRequest message"
         ));
     };
+    let _busy = crate::bluetooth::TransferGuard::new();
 
     // Filenames are sanitized to a bare file name (no path components) to
     // prevent path traversal into arbitrary destinations, and a colliding

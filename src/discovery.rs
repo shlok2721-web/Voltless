@@ -121,6 +121,12 @@ impl DiscoveredPeer {
 /// actually here right now" (filter the result by device ID) and for the
 /// one-time bootstrap case where no device is registered yet.
 pub async fn discover(timeout: Duration) -> Result<Vec<DiscoveredPeer>> {
+    discover_until(timeout, None).await
+}
+
+/// Like [`discover`], but returns as soon as a peer with device ID `want` has
+/// been resolved instead of always waiting out the full `timeout`.
+async fn discover_until(timeout: Duration, want: Option<Uuid>) -> Result<Vec<DiscoveredPeer>> {
     let daemon = ServiceDaemon::new().context("failed to start the mDNS browser")?;
     let receiver = daemon
         .browse(SERVICE_TYPE)
@@ -156,7 +162,11 @@ pub async fn discover(timeout: Duration) -> Result<Vec<DiscoveredPeer>> {
                     addrs,
                     port: info.get_port(),
                 };
+                let is_wanted = want.is_some() && peer.device_id == want && !peer.addrs.is_empty();
                 found.insert(info.get_fullname().to_string(), peer);
+                if is_wanted {
+                    break;
+                }
             }
             Ok(_) => {}
             Err(_) => break, // timed out on this iteration's recv
@@ -172,6 +182,6 @@ pub async fn discover(timeout: Duration) -> Result<Vec<DiscoveredPeer>> {
 /// elapses. This -- never a cached SSID/IP -- is how we confirm "yes, the
 /// registered device is actually reachable right now".
 pub async fn find_device(device_id: Uuid, timeout: Duration) -> Result<Option<DiscoveredPeer>> {
-    let peers = discover(timeout).await?;
+    let peers = discover_until(timeout, Some(device_id)).await?;
     Ok(peers.into_iter().find(|p| p.device_id == Some(device_id)))
 }

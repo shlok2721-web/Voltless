@@ -55,11 +55,27 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Longest we wait for the next chunk of a transfer already under way.
 const CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const ACK_BASE_TIMEOUT: Duration = Duration::from_secs(20);
-/// After a failed dial, automatic syncs do not retry for this long (manual
-/// "Send clipboard now" always tries).
-const DIAL_BACKOFF: Duration = Duration::from_secs(30);
-/// How long a queued clip waits for the link to come up.
-const LINK_WAIT: Duration = Duration::from_secs(25);
+/// Dials that may fail (or open a profile whose stream never arrives) in a
+/// row before a queued clip is given up on. Between them the wait grows, see
+/// [`dial_backoff`]; a manual "Send clipboard now" resets the count.
+const MAX_DIAL_FAILURES: u32 = 4;
+/// A queued clip older than this is dropped rather than delivered long after
+/// the user copied it.
+const PENDING_MAX_AGE: Duration = Duration::from_secs(150);
+/// How often the hub re-checks whether a queued clip can be dialled now.
+const HUB_TICK: Duration = Duration::from_secs(2);
+
+/// Wait before the next dial after `failures` consecutive failures. Short
+/// enough that a copy still arrives, long enough not to keep paging a phone
+/// that is out of range (which also costs Wi-Fi throughput on a shared chip).
+fn dial_backoff(failures: u32) -> Duration {
+    match failures {
+        0 | 1 => Duration::from_secs(5),
+        2 => Duration::from_secs(12),
+        3 => Duration::from_secs(25),
+        _ => Duration::from_secs(40),
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -293,9 +309,12 @@ pub fn b64_decode(s: &str) -> Option<Vec<u8>> {
 // ---------------------------------------------------------------------------
 // Which phone are we talking to?
 
-/// The registered phone's Bluetooth address, from the same places the
-/// controller uses: Settings override, keyring, then whatever the phone told
-/// us in a `Hello`.
+/// The registered phone's Bluetooth address: Settings override, then the
+/// identity registry (written whenever a Bluetooth handshake or an incoming
+/// clipboard link taught us the address), and only last the keyring. The
+/// keyring is a D-Bus round trip that can stall while the login keyring is
+/// locked, so it must never be what a clipboard dial or an incoming link's
+/// authorisation depends on -- hence also the timeout.
 async fn known_phone_address() -> Option<Address> {
     if let Some(a) = crate::settings::load()
         .bt_mac
@@ -303,19 +322,26 @@ async fn known_phone_address() -> Option<Address> {
     {
         return Some(a);
     }
-    if let Ok(Some((mac, _name))) = crate::keyring::load_device().await {
+    if let Some(a) = crate::identity::only_known_device()
+        .and_then(|k| k.bt_address)
+        .and_then(|s| s.parse::<Address>().ok())
+    {
+        return Some(a);
+    }
+    if let Ok(Ok(Some((mac, _name)))) =
+        tokio::time::timeout(Duration::from_secs(3), crate::keyring::load_device()).await
+    {
         if let Ok(a) = mac.parse::<Address>() {
             return Some(a);
         }
     }
-    crate::identity::only_known_device()
-        .and_then(|k| k.bt_address)
-        .and_then(|s| s.parse::<Address>().ok())
+    None
 }
 
 /// An incoming link is accepted only from the registered phone: either its
 /// Bluetooth address is the one we know, or its persistent device ID is.
-/// (BlueZ already required the device to be paired.)
+/// (BlueZ already required the device to be paired.) A phone recognised by ID
+/// has its address remembered, so dialling it later needs no keyring.
 async fn is_authorized(peer_addr: Option<Address>, peer_id: Option<Uuid>) -> bool {
     if let (Some(a), Some(known)) = (peer_addr, known_phone_address().await) {
         if a == known {
@@ -324,6 +350,9 @@ async fn is_authorized(peer_addr: Option<Address>, peer_id: Option<Uuid>) -> boo
     }
     if let (Some(id), Some(known)) = (peer_id, crate::identity::only_known_device()) {
         if known.device_id == id {
+            if let Some(a) = peer_addr {
+                let _ = crate::identity::set_bt_address(id, &a.to_string());
+            }
             return true;
         }
     }
@@ -384,9 +413,10 @@ pub async fn run(
     let mut pending: Option<(Arc<ClipPayload>, Instant)> = None;
     let mut dialing = false;
     let mut backoff_until: Option<Instant> = None;
+    let mut fail_count: u32 = 0;
     let mut last_retry_sha: Option<String> = None;
     let mut next_id: u64 = 1;
-    let mut tick = tokio::time::interval(Duration::from_secs(5));
+    let mut tick = tokio::time::interval(HUB_TICK);
 
     loop {
         tokio::select! {
@@ -396,15 +426,16 @@ pub async fn run(
                 if deliver(&mut links, &payload) {
                     continue;
                 }
-                if !manual && backoff_until.is_some_and(|t| Instant::now() < t) {
-                    // Phone was unreachable a moment ago; stay quiet.
-                    continue;
+                if manual {
+                    // The user asked explicitly: forget earlier failures.
+                    fail_count = 0;
+                    backoff_until = None;
                 }
+                // The newest clip replaces any older one still waiting. It is
+                // kept (not dropped) while the phone is out of reach or a file
+                // transfer is running; the tick below dials when it can.
                 pending = Some((payload, Instant::now()));
-                if !dialing {
-                    dialing = true;
-                    spawn_dial(&adapter, &hub_tx);
-                }
+                try_start_dial(&adapter, &hub_tx, &mut dialing, backoff_until);
             }
 
             msg = hub_rx.recv() => {
@@ -412,6 +443,8 @@ pub async fn run(
                 match msg {
                     HubMsg::LinkUp { id, out, name } => {
                         links.push((id, out));
+                        fail_count = 0;
+                        backoff_until = None;
                         let _ = evt_tx.send(ClipEvent::Link(Some(name)));
                         if let Some((p, _)) = pending.take() {
                             deliver(&mut links, &p);
@@ -432,10 +465,7 @@ pub async fn run(
                                 last_retry_sha = Some(p.sha256.clone());
                                 if !deliver(&mut links, &p) {
                                     pending = Some((p, Instant::now()));
-                                    if !dialing {
-                                        dialing = true;
-                                        spawn_dial(&adapter, &hub_tx);
-                                    }
+                                    try_start_dial(&adapter, &hub_tx, &mut dialing, backoff_until);
                                 }
                             }
                         }
@@ -444,18 +474,26 @@ pub async fn run(
                         dialing = false;
                         match result {
                             // Opened via the BlueZ profile: the stream arrives
-                            // through `profile_handle` below, like any inbound link.
-                            Ok(None) => {}
+                            // through `profile_handle` below, like any inbound
+                            // link. Counted as a failure until `LinkUp` proves
+                            // it worked, so a stream that never arrives cannot
+                            // make us dial in a tight loop.
+                            Ok(None) => {
+                                fail_count += 1;
+                                backoff_until = Some(Instant::now() + Duration::from_secs(10));
+                            }
                             Ok(Some(stream)) => {
+                                fail_count += 1;
+                                backoff_until = Some(Instant::now() + Duration::from_secs(10));
                                 let id = next_id;
                                 next_id += 1;
                                 tokio::spawn(run_link(stream, id, ctx.clone()));
                             }
                             Err(e) => {
-                                pending = None;
-                                backoff_until = Some(Instant::now() + DIAL_BACKOFF);
+                                fail_count += 1;
+                                backoff_until = Some(Instant::now() + dial_backoff(fail_count));
                                 let _ = evt_tx.send(ClipEvent::Error(format!(
-                                    "Clipboard: phone not reachable over Bluetooth ({e})"
+                                    "Clipboard: phone not reachable over Bluetooth yet ({e})"
                                 )));
                             }
                         }
@@ -488,17 +526,44 @@ pub async fn run(
 
             _ = tick.tick() => {
                 if let Some((_, since)) = &pending {
-                    if !dialing && links.is_empty() && since.elapsed() > LINK_WAIT {
+                    let too_old = since.elapsed() > PENDING_MAX_AGE && !dialing;
+                    let gave_up = fail_count >= MAX_DIAL_FAILURES && !dialing && links.is_empty();
+                    if gave_up || too_old {
                         pending = None;
-                        backoff_until = Some(Instant::now() + DIAL_BACKOFF);
+                        fail_count = 0;
+                        backoff_until = None;
                         let _ = evt_tx.send(ClipEvent::Error(
                             "Clipboard: the phone did not answer over Bluetooth. Is Voltless running on it?".into(),
                         ));
+                    } else if links.is_empty() {
+                        try_start_dial(&adapter, &hub_tx, &mut dialing, backoff_until);
                     }
                 }
             }
         }
     }
+}
+
+/// Starts a dial if one may start now: none already running, the back-off has
+/// passed and no file transfer is using Bluetooth/Wi-Fi. Otherwise the clip
+/// simply stays queued and the hub tick tries again.
+fn try_start_dial(
+    adapter: &Adapter,
+    hub_tx: &mpsc::UnboundedSender<HubMsg>,
+    dialing: &mut bool,
+    backoff_until: Option<Instant>,
+) {
+    if *dialing {
+        return;
+    }
+    if backoff_until.is_some_and(|t| Instant::now() < t) {
+        return;
+    }
+    if crate::bluetooth::TRANSFER_ACTIVE.load(Ordering::SeqCst) {
+        return;
+    }
+    *dialing = true;
+    spawn_dial(adapter, hub_tx);
 }
 
 async fn setup() -> Result<(Session, Adapter, ProfileHandle)> {
@@ -576,10 +641,17 @@ fn spawn_dial(adapter: &Adapter, hub_tx: &mpsc::UnboundedSender<HubMsg>) {
 /// Opens the clipboard channel to the registered phone: first through BlueZ
 /// (`connect_profile`, which needs the phone's SDP record), then, if that
 /// fails, through a direct SDP lookup + raw RFCOMM connect.
+///
+/// There is deliberately no up-front `Device.Connect`: it tries every profile
+/// the phone offers, commonly fails with "profile unavailable" for a phone that
+/// only has our custom services (which used to abort the whole dial), and
+/// `connect_profile` / the raw connect bring the link up by themselves. The
+/// whole connect phase runs under the global Bluetooth dial lock shared with the
+/// file-transfer control channel, so the two never page the phone at once.
 async fn dial(adapter: &Adapter) -> Result<Option<RfcommStream>> {
-    let addr = known_phone_address()
-        .await
-        .ok_or_else(|| anyhow!("no phone registered yet"))?;
+    let addr = known_phone_address().await.ok_or_else(|| {
+        anyhow!("no phone registered yet (connect once over Wi-Fi or Bluetooth from the main window)")
+    })?;
     crate::bluetooth::ensure_adapter_powered(adapter).await?;
     let device = adapter
         .device(addr)
@@ -587,13 +659,10 @@ async fn dial(adapter: &Adapter) -> Result<Option<RfcommStream>> {
     if !device.is_paired().await.unwrap_or(false) {
         bail!("{addr} is not paired");
     }
-    if !device.is_connected().await.unwrap_or(false) {
-        tokio::time::timeout(Duration::from_secs(15), device.connect())
-            .await
-            .map_err(|_| anyhow!("timed out connecting to {addr}"))?
-            .with_context(|| format!("failed to establish a Bluetooth link to {addr}"))?;
-    }
+    crate::bluetooth::with_bt_dial(dial_locked(addr, &device)).await
+}
 
+async fn dial_locked(addr: Address, device: &bluer::Device) -> Result<Option<RfcommStream>> {
     if let Ok(Ok(())) =
         tokio::time::timeout(Duration::from_secs(12), device.connect_profile(&CLIP_UUID)).await
     {
@@ -607,7 +676,7 @@ async fn dial(adapter: &Adapter) -> Result<Option<RfcommStream>> {
     let mut last: Option<anyhow::Error> = None;
     for channel in channels {
         let sa = bluer::rfcomm::SocketAddr::new(addr, channel);
-        match tokio::time::timeout(Duration::from_secs(5), RfcommStream::connect(sa)).await {
+        match tokio::time::timeout(Duration::from_secs(6), RfcommStream::connect(sa)).await {
             Ok(Ok(stream)) => return Ok(Some(stream)),
             Ok(Err(e)) => last = Some(anyhow!("RFCOMM channel {channel} refused: {e}")),
             Err(_) => last = Some(anyhow!("RFCOMM channel {channel} timed out")),
