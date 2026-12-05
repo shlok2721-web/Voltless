@@ -497,16 +497,45 @@ fn install_icon() {
 }
 
 fn main() -> glib::ExitCode {
+    // `--background` (or `--hidden`): start with no window, e.g. from autostart.
+    let background = std::env::args().any(|a| a == "--background" || a == "--hidden");
+    if background && std::env::var_os("GSK_RENDERER").is_none() {
+        // Software rendering needs far less memory than a GPU context, and a
+        // mostly hidden window does not need the GPU. (Safe: still single-threaded.)
+        std::env::set_var("GSK_RENDERER", "cairo");
+    }
+
     let app = Application::builder()
         .application_id("dev.local.airdrop-lan")
         .build();
 
-    app.connect_activate(|app| {
+    // Closing the window only hides it: the Bluetooth/Wi-Fi/clipboard backend
+    // must keep running, otherwise transfers and clipboard sync stop the moment
+    // the window goes away. Quit with Ctrl+Q (or kill the process).
+    std::mem::forget(app.hold());
+
+    let quit = gio::SimpleAction::new("quit", None);
+    {
+        let app = app.clone();
+        quit.connect_activate(move |_, _| app.quit());
+    }
+    app.add_action(&quit);
+    app.set_accels_for_action("app.quit", &["<Primary>q"]);
+
+    app.connect_activate(move |app| {
+        // Launching the program again (menu entry, second `airdrop-lan`) just
+        // brings the existing window back instead of starting a second backend.
+        if let Some(win) = MAIN_WINDOW.with(|w| w.borrow().clone()) {
+            win.present();
+            return;
+        }
         load_css();
         install_icon();
-        build_ui(app);
+        let win = build_ui(app, !background);
+        MAIN_WINDOW.with(|w| *w.borrow_mut() = Some(win));
     });
-    app.run()
+    // Our own flags are handled above; GApplication must not see them.
+    app.run_with_args(&["airdrop-lan"])
 }
 
 /// User-selectable appearance. `System` follows the desktop light/dark setting.
@@ -542,6 +571,8 @@ thread_local! {
     static SYSTEM_DARK: Cell<bool> = const { Cell::new(false) };
     /// The application stylesheet, kept so it can be reloaded on a mode change.
     static PROVIDER: RefCell<Option<CssProvider>> = const { RefCell::new(None) };
+    /// The one main window, kept alive (hidden) after "close".
+    static MAIN_WINDOW: RefCell<Option<ApplicationWindow>> = const { RefCell::new(None) };
 }
 
 /// Where the chosen appearance is remembered (separate from settings.json so
@@ -739,7 +770,7 @@ fn apply_status_badge(badge: &GtkBox, icon: &Image, status: &str) {
     icon.set_icon_name(Some(status_icon_name(status)));
 }
 
-fn build_ui(app: &Application) {
+fn build_ui(app: &Application, show: bool) -> ApplicationWindow {
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<AppCommand>();
     let (ui_tx, mut ui_rx) = mpsc::unbounded_channel::<UiEvent>();
 
@@ -748,7 +779,15 @@ fn build_ui(app: &Application) {
     // main loop. All cross-thread traffic goes through the two mpsc channels
     // above.
     std::thread::spawn(move || {
-        let rt = tokio::runtime::Runtime::new().expect("failed to start Tokio runtime");
+        // Two workers (not one per CPU core) and short-lived helper threads: the
+        // backend is mostly idle I/O, and every extra thread costs memory.
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(8)
+            .thread_keep_alive(std::time::Duration::from_secs(2))
+            .enable_all()
+            .build()
+            .expect("failed to start Tokio runtime");
         rt.block_on(controller::run_controller(cmd_rx, ui_tx));
     });
 
@@ -1078,7 +1117,15 @@ fn build_ui(app: &Application) {
         }
     });
 
-    window.present();
+    // The close button hides the window; the backend keeps running.
+    window.connect_close_request(|w| {
+        w.set_visible(false);
+        glib::Propagation::Stop
+    });
+    if show {
+        window.present();
+    }
+    window
 }
 
 // --- Settings-window building blocks (Windows 11 "Settings"-style groups) ---

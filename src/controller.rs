@@ -202,8 +202,48 @@ pub async fn run_controller(
     // Scans kicked off by the phone's "hotspot starting" signal while idle.
     let mut idle_scan: Option<wifi::ScanBurst> = None;
 
+    // Background reconnect: after a drop (phone asleep, Wi-Fi roamed, out of
+    // range) the link is re-established quietly, with a growing pause so an
+    // absent phone is not paged all day: 30 s, 60 s, 2 min, then every 5 min.
+    let mut reconnect_failures: u32 = 0;
+    let mut next_reconnect: Option<std::time::Instant> = None;
+
     loop {
+        if link.is_some() {
+            reconnect_failures = 0;
+            next_reconnect = None;
+        } else if next_reconnect.is_none() {
+            let wait = match reconnect_failures {
+                0 => 30,
+                1 => 60,
+                2 => 120,
+                _ => 300,
+            };
+            next_reconnect = Some(std::time::Instant::now() + Duration::from_secs(wait));
+        }
+        let reconnect_at = if link.is_none() { next_reconnect } else { None };
+
         tokio::select! {
+            _ = async {
+                match reconnect_at {
+                    Some(t) => tokio::time::sleep_until(tokio::time::Instant::from_std(t)).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                next_reconnect = None;
+                // Never compete with a running transfer; try again next round.
+                if link.is_none() && !crate::bluetooth::TRANSFER_ACTIVE.load(std::sync::atomic::Ordering::SeqCst) {
+                    match ensure_link_any(
+                        &mut bt, &me, &mut device_addr, &mut device_id, &mut link, &ui_tx,
+                    )
+                    .await
+                    {
+                        Ok(()) => reconnect_failures = 0,
+                        Err(_) => reconnect_failures = reconnect_failures.saturating_add(1),
+                    }
+                }
+            }
+
             cmd = async {
                 if let Some(cmd) = pending_commands.pop_front() {
                     Some(cmd)
@@ -460,7 +500,12 @@ pub async fn run_controller(
                     }
                     Err(e) => {
                         link = None;
-                        let _ = ui_tx.send(UiEvent::DeviceStatus(format!("Disconnected: {e}")));
+                        let _ = ui_tx.send(UiEvent::DeviceStatus(format!(
+                            "Disconnected: {e} (reconnecting in the background)"
+                        )));
+                        // First retry soon: a brief Wi-Fi hiccup should heal quickly.
+                        reconnect_failures = 0;
+                        next_reconnect = None;
                     }
                 }
             }
@@ -709,8 +754,7 @@ async fn bt_direct_link(
         }
     };
     let advertised = order.len();
-    let last_good =
-        crate::bluetooth::LAST_CONTROL_CHANNEL.load(std::sync::atomic::Ordering::Relaxed);
+    let last_good = crate::bluetooth::LAST_CONTROL_CHANNEL.load(std::sync::atomic::Ordering::Relaxed);
     if last_good != 0 && !order.contains(&last_good) {
         order.push(last_good);
     }
@@ -724,11 +768,7 @@ async fn bt_direct_link(
         .unwrap_or_default();
         let _ = ui_tx.send(UiEvent::Status(format!(
             "Probing RFCOMM channels 1..={PROBE_MAX_CHANNEL}{}",
-            if sdp_answered {
-                " (SDP reported none)"
-            } else {
-                ""
-            }
+            if sdp_answered { " (SDP reported none)" } else { "" }
         )));
         for ch in 1..=PROBE_MAX_CHANNEL {
             if !order.contains(&ch) && !clip.contains(&ch) {
@@ -1498,8 +1538,7 @@ async fn connect_to_phone(
                     // phone on the same Wi-Fi are often lost while its radio wakes up, and giving
                     // up here makes the phone start a hotspot it did not need.
                     if let Some(stream) =
-                        connect_with_retries(&endpoint, SHARED_NET_CONNECT_WINDOW, cancel_rx)
-                            .await?
+                        connect_with_retries(&endpoint, SHARED_NET_CONNECT_WINDOW, cancel_rx).await?
                     {
                         return Ok(stream);
                     }

@@ -109,7 +109,13 @@ pub fn install(root: &GtkBox) {
     {
         let enabled = enabled.clone();
         std::thread::spawn(move || {
-            let rt = tokio::runtime::Runtime::new().expect("failed to start clipboard runtime");
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .max_blocking_threads(2)
+                .thread_keep_alive(std::time::Duration::from_secs(2))
+                .enable_all()
+                .build()
+                .expect("failed to start clipboard runtime");
             rt.block_on(clipboard::run(cmd_rx, evt_tx, my_id, enabled));
         });
     }

@@ -50,6 +50,7 @@ impl WifiListener {
             .await
             .context("Wi-Fi control listener failed")?;
         let _ = stream.set_nodelay(true);
+        enable_keepalive(&stream);
         Ok((stream, peer_addr))
     }
 }
@@ -62,7 +63,22 @@ pub async fn connect(addr: SocketAddr) -> Result<TcpStream> {
         .map_err(|_| anyhow!("timed out connecting to {addr}"))?
         .with_context(|| format!("failed to connect to {addr}"))?;
     let _ = stream.set_nodelay(true);
+    enable_keepalive(&stream);
     Ok(stream)
+}
+
+/// Turns on TCP keepalive: the first probe after 25 s idle, then every 10 s,
+/// dropped after 3 misses (~55 s). Without it an idle control link whose peer
+/// vanished stays "up" until the next write fails with `Connection timed out
+/// (os error 110)`. `TCP_USER_TIMEOUT` bounds the same thing for unacked data.
+pub fn enable_keepalive(stream: &TcpStream) {
+    let sock = socket2::SockRef::from(stream);
+    let ka = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(25))
+        .with_interval(Duration::from_secs(10))
+        .with_retries(3);
+    let _ = sock.set_tcp_keepalive(&ka);
+    let _ = sock.set_tcp_user_timeout(Some(Duration::from_secs(45)));
 }
 
 /// Builds one `SocketAddr` per advertised address for a discovered peer, in

@@ -31,3 +31,8 @@ hex = "0.4"
 # the two sides can find each other on the local network without any
 # hardcoded IP (DHCP can and does change it) and without Bluetooth.
 mdns-sd = "0.11"
+
+# TCP keepalive on the Wi-Fi control sockets, so a phone that silently left the
+# network (or whose radio went to sleep) is noticed in about a minute instead of
+# leaving a dead "connected" link behind.
+socket2 = { version = "0.5", features = ["all"] }

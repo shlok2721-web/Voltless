@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Voltless (background)
+Comment=Keeps Voltless connected to the phone: file transfer and clipboard sync, no window
+# Copy to ~/.config/autostart/ and change the path to wherever the binary is installed.
+# MALLOC_ARENA_MAX=2 trims memory held by the allocator; --background starts without a window.
+Exec=env MALLOC_ARENA_MAX=2 airdrop-lan --background
+Terminal=false
+X-GNOME-Autostart-enabled=true
