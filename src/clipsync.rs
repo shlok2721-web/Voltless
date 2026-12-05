@@ -279,14 +279,17 @@ fn skip_or_err(auto: bool, message: String) -> Result<Option<ClipPayload>, Strin
 
 /// `Ok(None)`: nothing to send (empty, or deliberately skipped).
 /// `Err`: something the user should be told, e.g. too large.
-async fn read_local(clipboard: &gdk::Clipboard, auto: bool) -> Result<Option<ClipPayload>, String> {
+async fn read_local(
+    clipboard: &gdk::Clipboard,
+    auto: bool,
+) -> Result<Option<ClipPayload>, String> {
     let formats = clipboard.formats();
     if auto && formats.contain_mime_type("x-kde-passwordManagerHint") {
         return Ok(None);
     }
 
     // 1. Copied files come first: file managers also offer the path as text.
-    if formats.contain_gtype(gdk::FileList::static_type()) {
+    if formats.contains_type(gdk::FileList::static_type()) {
         let value = clipboard
             .read_value_future(gdk::FileList::static_type(), glib::Priority::DEFAULT)
             .await
@@ -298,7 +301,7 @@ async fn read_local(clipboard: &gdk::Clipboard, auto: bool) -> Result<Option<Cli
     }
 
     // 2. Text.
-    if formats.contain_gtype(String::static_type()) {
+    if formats.contains_type(String::static_type()) {
         match clipboard.read_text_future().await {
             Ok(Some(text)) if !text.is_empty() => {
                 return ClipPayload::text(text.as_str(), auto)
@@ -311,7 +314,7 @@ async fn read_local(clipboard: &gdk::Clipboard, auto: bool) -> Result<Option<Cli
     }
 
     // 3. Image.
-    if formats.contain_gtype(gdk::Texture::static_type()) {
+    if formats.contains_type(gdk::Texture::static_type()) {
         match clipboard.read_texture_future().await {
             Ok(Some(texture)) => return image_payload(&texture, auto).map(Some),
             Ok(None) => {}
