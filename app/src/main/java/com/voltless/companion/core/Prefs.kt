@@ -77,6 +77,8 @@ class Prefs(ctx: Context) {
     val saveTree = MutableStateFlow(sp.getString("save_tree", null))
     val hotspotMethod = MutableStateFlow(HotspotMethod.of(sp.getString("hs_method", null)))
     val reuseWifi = MutableStateFlow(sp.getBoolean("reuse_wifi", true))
+    /** Automatic clipboard sync with the laptop (over Bluetooth). "Send clipboard" works regardless. */
+    val clipSync = MutableStateFlow(sp.getBoolean("clip_sync", true))
     val manualSsid = MutableStateFlow(sp.getString("man_ssid", "") ?: "")
     val manualPass = MutableStateFlow(SecretBox.open(sp.getString("man_pass", null)))
     val history = MutableStateFlow(loadHistory())
@@ -119,6 +121,7 @@ class Prefs(ctx: Context) {
     fun setSaveTree(uri: String?) { sp.edit().putString("save_tree", uri).apply(); saveTree.value = uri }
     fun setHotspotMethod(m: HotspotMethod) { sp.edit().putString("hs_method", m.id).apply(); hotspotMethod.value = m }
     fun setReuseWifi(v: Boolean) { sp.edit().putBoolean("reuse_wifi", v).apply(); reuseWifi.value = v }
+    fun setClipSync(v: Boolean) { sp.edit().putBoolean("clip_sync", v).apply(); clipSync.value = v }
 
     fun setManualCredentials(ssid: String, pass: String) {
         sp.edit().putString("man_ssid", ssid).putString("man_pass", SecretBox.seal(pass)).apply()

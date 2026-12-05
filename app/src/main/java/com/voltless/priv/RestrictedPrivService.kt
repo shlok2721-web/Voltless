@@ -57,4 +57,10 @@ class RestrictedPrivService(
     override fun shizukuSetAllowed(uid: Int, allowed: Boolean) {}
     override fun shizukuForget(uid: Int) {}
     override fun shizukuResendBinders() {}
+
+    // Clipboard access is for Voltless's own clipboard sync only -- never handed to a granted
+    // third-party app, whatever scope it holds, since that would let any app with a grant read
+    // every other app's clipboard in the background.
+    override fun getClipboardText(): String = "FAILED: access denied"
+    override fun setClipboardText(text: String): String = "FAILED: access denied"
 }

@@ -7,6 +7,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import androidx.core.content.ContextCompat
 import com.voltless.companion.bluetooth.BtManager
+import com.voltless.companion.clipboard.ClipManager
 import com.voltless.companion.hotspot.HotspotManager
 import com.voltless.companion.hotspot.ShizukuBridge
 import com.voltless.companion.wifi.WifiControlManager
@@ -23,6 +24,7 @@ object Core {
     lateinit var wifi: WifiControlManager
     lateinit var hotspot: HotspotManager
     lateinit var engine: TransferEngine
+    lateinit var clip: ClipManager
     private var ready = false
 
     fun init(app: Application) {
@@ -34,6 +36,7 @@ object Core {
         wifi = WifiControlManager(app, prefs, scope)
         hotspot = HotspotManager(app, prefs, scope)
         engine = TransferEngine(app, prefs, bt, wifi, hotspot, notifier, scope)
+        clip = ClipManager(app, prefs, bt, scope)
         bt.onIncoming = { engine.handleIncoming(it) }
         wifi.onIncoming = { engine.handleIncoming(it) }
         ShizukuBridge.init(app)

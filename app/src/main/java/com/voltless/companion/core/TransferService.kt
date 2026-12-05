@@ -31,7 +31,10 @@ class TransferService : Service() {
             Core.notifier.foreground("Voltless", "Starting…", null),
             ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE,
         )
-        if (Core.bt.hasPermission()) Core.bt.startListening()
+        if (Core.bt.hasPermission()) {
+            Core.bt.startListening()
+            Core.clip.startListening() // clipboard sync: its own RFCOMM service, Bluetooth only
+        }
         // Wi-Fi control listener + NSD advertisement: needs no registration, so a laptop can find us for first-time pairing.
         if (Core.prefs.listening.value) Core.wifi.startListening()
         watcher = Core.scope.launch {
@@ -40,7 +43,10 @@ class TransferService : Service() {
                 Core.wifi.listening,
             ) { a -> Snapshot(a[0] as TransferUi, a[1] as Boolean, (a[2] as Boolean) || (a[5] as Boolean), a[3] as String?, a[4] as Boolean) }
                 .collect { v ->
-                    if (v.wantListen && Core.bt.hasPermission()) Core.bt.startListening()
+                    if (v.wantListen && Core.bt.hasPermission()) {
+                        Core.bt.startListening()
+                        Core.clip.startListening()
+                    }
                     if (v.wantListen) Core.wifi.startListening()
                     val text = when {
                         v.ui.active -> "${if (v.ui.sending) "Sending" else "Receiving"} ${v.ui.name}: ${v.ui.detail}"
@@ -51,6 +57,7 @@ class TransferService : Service() {
                     runCatching { notifyForeground(text, v.ui) }
                     if (!v.busy && !v.ui.active && !v.wantListen) {
                         Core.bt.stopListening()
+                        Core.clip.stopListening()
                         Core.wifi.stopListening()
                         stopSelf()
                     }
@@ -77,6 +84,7 @@ class TransferService : Service() {
     override fun onDestroy() {
         watcher?.cancel()
         Core.bt.stopListening()
+        Core.clip.stopListening()
         Core.wifi.stopListening()
         super.onDestroy()
     }

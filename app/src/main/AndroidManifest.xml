@@ -62,6 +62,26 @@
             </intent-filter>
         </activity>
 
+        <!-- Invisible: reads the clipboard while briefly focused (see ClipboardSendActivity). -->
+        <activity
+            android:name=".clipboard.ClipboardSendActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:taskAffinity=""
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
+        <!-- Hands received clipboard images to other apps as content:// URIs. -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.clipfiles"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/clip_file_paths" />
+        </provider>
+
         <service
             android:name=".core.TransferService"
             android:exported="false"

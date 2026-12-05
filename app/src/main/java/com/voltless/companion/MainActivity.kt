@@ -2,6 +2,7 @@ package com.voltless.companion
 
 import android.bluetooth.BluetoothAdapter
 import android.content.ActivityNotFoundException
+import android.content.ClipboardManager
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
@@ -86,6 +87,24 @@ class MainActivity : ComponentActivity() {
         if (Core.prefs.listening.value) Core.startService(this)
     }
 
+    /** While Voltless is open, anything you copy is picked up (Android only allows reading the clipboard when focused). */
+    private val clipListener = ClipboardManager.OnPrimaryClipChangedListener { Core.clip.onAppFocused(this) }
+
+    override fun onResume() {
+        super.onResume()
+        getSystemService(ClipboardManager::class.java)?.addPrimaryClipChangedListener(clipListener)
+    }
+
+    override fun onPause() {
+        getSystemService(ClipboardManager::class.java)?.removePrimaryClipChangedListener(clipListener)
+        super.onPause()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) Core.clip.onAppFocused(this)
+    }
+
     private fun onSendClicked() {
         if (!Core.prefs.hasPeer() && Core.bt.bondedDevices().isEmpty()) {
             toast("Pair this phone with your laptop (Bluetooth) or join the same Wi-Fi first.")
@@ -98,14 +117,33 @@ class MainActivity : ComponentActivity() {
     private fun handleShare(i: Intent?) {
         if (i?.action != Intent.ACTION_SEND) return
         val uri = IntentCompat.getParcelableExtra(i, Intent.EXTRA_STREAM, Uri::class.java)
+        val sharedText = i.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
         i.action = Intent.ACTION_MAIN
-        if (uri == null) { toast("Nothing to send."); return }
+        if (uri == null) {
+            // Shared text (Share > Voltless on selected text) goes to the laptop's clipboard, not as a file.
+            if (!sharedText.isNullOrEmpty()) { shareTextToClipboard(sharedText); return }
+            toast("Nothing to send."); return
+        }
         if (!Core.prefs.hasPeer() && Core.bt.bondedDevices().isEmpty()) {
             toast("Pair this phone with your laptop (Bluetooth) or join the same Wi-Fi first.")
             showSettings = true
             return
         }
         sendUri(uri)
+    }
+
+    private fun shareTextToClipboard(text: String) {
+        if (!Core.prefs.hasPeer() && Core.bt.bondedDevices().isEmpty()) {
+            toast("Pair this phone with your laptop first.")
+            showSettings = true
+            return
+        }
+        pending = {
+            Core.clip.sendText(text, auto = false, toast = true)
+            if (Core.prefs.listening.value) Core.startService(this)
+        }
+        val missing = Perms.missing(this)
+        if (missing.isNotEmpty()) permLauncher.launch(missing.toTypedArray()) else afterPermissions()
     }
 
     /** Permissions -> Bluetooth on -> start the transfer (and the foreground service that keeps it alive). */

@@ -6,7 +6,7 @@ package com.voltless.priv
  */
 object PrivPolicy {
     /** Bump when IPrivService or PrivServiceImpl's behaviour changes incompatibly. */
-    const val SERVER_VERSION = "voltless-priv-2-shizuku"
+    const val SERVER_VERSION = "voltless-priv-3-clipboard"
 
     /** authority of PrivProvider, the handoff point other apps and our own UI talk to. */
     fun providerAuthority(applicationId: String) = "$applicationId.priv"

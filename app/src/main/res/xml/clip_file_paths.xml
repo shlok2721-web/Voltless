@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Images received from the laptop are written here and put on the clipboard as content:// URIs. -->
+<paths>
+    <cache-path name="clip" path="clip/" />
+</paths>

@@ -60,4 +60,21 @@ interface IPrivService {
 
     /** Push the Shizuku binder to every client app again. */
     void shizukuResendBinders();
+
+    // ---- Clipboard (used only by Voltless's own clipboard sync) ------------------------------
+
+    /**
+     * Reads the system's current primary clip without needing window focus or IME status, by
+     * calling the clipboard service as the privileged server's own uid (root bypasses the
+     * focused-app/IME check that normally applies to AppOpsManager.OP_READ_CLIPBOARD; plain shell
+     * does not, so this reliably works only when "Setup privilege" used root). Returns JSON
+     * {"text","timestamp"} for a plain-text clip, "" if the clipboard is empty or not text, or
+     * "FAILED: ..." if the privileged uid still isn't allowed to read it on this device/build.
+     */
+    String getClipboardText();
+
+    /** Sets the primary clip to plain text. Writing has never required focus, so this mainly
+     * exists for symmetry/testing; the app writes directly via ClipboardManager instead. Returns
+     * "OK" or "FAILED: ...". */
+    String setClipboardText(String text);
 }

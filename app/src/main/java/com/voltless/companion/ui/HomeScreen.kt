@@ -22,6 +22,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -39,6 +40,8 @@ import com.voltless.companion.R
 import com.voltless.companion.core.Core
 import com.voltless.companion.core.Perms
 import com.voltless.companion.core.Phase
+import com.voltless.companion.hotspot.ShizukuBridge
+import com.voltless.companion.hotspot.ShizukuStatus
 import com.voltless.companion.core.humanSize
 import kotlinx.coroutines.delay
 import java.text.DateFormat
@@ -149,6 +152,57 @@ fun HomeScreen(
                 Icon(painterResource(R.drawable.ic_upload), null, Modifier.size(22.dp))
                 Spacer(Modifier.width(10.dp))
                 Text("Send file", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+            }
+        }
+
+        item {
+            val clipOn by Core.prefs.clipSync.collectAsStateWithLifecycle()
+            val clipStatus by Core.clip.status.collectAsStateWithLifecycle()
+            val clipLink by Core.clip.linkedTo.collectAsStateWithLifecycle()
+            val clipPriv by ShizukuBridge.status.collectAsStateWithLifecycle()
+            VCard(Modifier.animateContentSize()) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconBadge(R.drawable.ic_clipboard)
+                    Spacer(Modifier.width(14.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text("Clipboard sync", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            if (clipLink != null) "Linked to $clipLink over Bluetooth"
+                            else "Bluetooth only. Text up to 200 KB, images up to 3 MB.",
+                            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(checked = clipOn, onCheckedChange = { Core.prefs.setClipSync(it) })
+                }
+                if (clipStatus.text.isNotEmpty()) {
+                    Text(
+                        clipStatus.text,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (clipStatus.error) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(top = 10.dp),
+                    )
+                }
+                Spacer(Modifier.height(12.dp))
+                OutlinedButton(onClick = { Core.clip.sendCurrentClipboard(ctx, toast = false) }, modifier = Modifier.fillMaxWidth()) {
+                    Icon(painterResource(R.drawable.ic_clipboard), null, Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Send clipboard now")
+                }
+                Text(
+                    if (clipPriv == ShizukuStatus.READY) {
+                        "Privileged access is on, so copies made anywhere on the phone are sent right away, not just while " +
+                            "Voltless is on screen. From other apps you can still use the notification's Send clipboard " +
+                            "button, or Share > Voltless on selected text. Anything the laptop copies is applied to this " +
+                            "phone at any time."
+                    } else {
+                        "Android only lets an app read the clipboard while it is open, so copies are sent automatically while Voltless is on screen. " +
+                            "From other apps use the notification's Send clipboard button, or Share > Voltless on selected text. " +
+                            "Anything the laptop copies is applied to this phone at any time. Turn on Privileged access in " +
+                            "Settings for background copies to sync immediately too."
+                    },
+                    style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 10.dp),
+                )
             }
         }
 

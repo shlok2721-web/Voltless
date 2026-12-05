@@ -185,7 +185,7 @@ fun SettingsScreen(onBack: () -> Unit, onPickFolder: () -> Unit) {
 
             SectionTitle("About")
             VCard {
-                SettingRow("Protocol", "RFCOMM ${Wire.SERVICE_UUID.take(8)}… · TCP ${Wire.TRANSFER_PORT} · ChaCha20-Poly1305 · SHA-256")
+                SettingRow("Protocol", "RFCOMM ${Wire.SERVICE_UUID.take(8)}… (control) + clipboard RFCOMM · TCP ${Wire.TRANSFER_PORT} · ChaCha20-Poly1305 · SHA-256")
             }
             Spacer(Modifier.height(32.dp))
         }

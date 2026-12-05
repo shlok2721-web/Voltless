@@ -11,6 +11,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import com.voltless.companion.MainActivity
 import com.voltless.companion.R
+import com.voltless.companion.clipboard.ClipboardSendActivity
 
 class Notifier(private val ctx: Context) {
     companion object {
@@ -37,6 +38,14 @@ class Notifier(private val ctx: Context) {
         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
     )
 
+    /** Opens the transparent [ClipboardSendActivity]: Android lets an app read the clipboard only while it has focus. */
+    private fun sendClipboardIntent(): PendingIntent = PendingIntent.getActivity(
+        ctx, 4,
+        Intent(ctx, ClipboardSendActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION or Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS),
+        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+    )
+
     fun foreground(title: String, text: String, ui: TransferUi?): Notification {
         val b = NotificationCompat.Builder(ctx, CH_STATUS)
             .setSmallIcon(R.drawable.ic_stat)
@@ -48,6 +57,8 @@ class Notifier(private val ctx: Context) {
             if (ui.phase == Phase.TRANSFERRING && ui.size > 0) b.setProgress(100, (ui.fraction * 100).toInt(), false)
             else b.setProgress(0, 0, true)
             b.addAction(0, "Cancel", serviceAction(TransferService.ACTION_CANCEL, 3))
+        } else {
+            b.addAction(0, "Send clipboard", sendClipboardIntent())
         }
         return b.build()
     }

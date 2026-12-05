@@ -47,6 +47,10 @@ class PrivServiceImpl(private val runningAsUid: Int) : IPrivService.Stub() {
 
     override fun shizukuResendBinders() { shizuku?.resendBinders() }
 
+    override fun getClipboardText(): String = readClipboardText()
+
+    override fun setClipboardText(text: String): String = writeClipboardText(text)
+
     override fun getVersion(): String = PrivPolicy.SERVER_VERSION
 
     override fun getUid(): Int = runningAsUid
@@ -382,6 +386,88 @@ class PrivServiceImpl(private val runningAsUid: Int) : IPrivService.Stub() {
             } catch (_: Throwable) {
                 -1
             }
+        }
+    }
+
+    // ---- Clipboard --------------------------------------------------------------------------
+    //
+    // IClipboard's AIDL shape has changed across releases (an attributionTag parameter was added
+    // around API 30, and some trees carry a trailing deviceId int) and we have no build-time
+    // dependency on the framework's hidden AIDL to compile against directly, so every call below
+    // is tried against a short list of plausible signatures via reflection and the first one that
+    // doesn't throw wins. This mirrors getHotspotConfig()'s multi-signature probing above.
+
+    private fun clipboardService(): Any {
+        val binder = Class.forName("android.os.ServiceManager")
+            .getMethod("getService", String::class.java).invoke(null, "clipboard") as? android.os.IBinder
+            ?: throw IllegalStateException("clipboard service unavailable")
+        return Class.forName("android.content.IClipboard\$Stub")
+            .getMethod("asInterface", android.os.IBinder::class.java).invoke(null, binder)
+    }
+
+    /** Tries [method] with each of [argVariants] in turn; returns the first non-exceptional result (which may itself
+     * be null, e.g. an empty clipboard, or a void method's always-null result). Throws the last variant's exception
+     * if every variant threw -- callers turn that into "FAILED: ...". */
+    private fun tryVariants(target: Any, method: String, argVariants: List<List<Any?>>): Any? {
+        var lastError: Throwable? = null
+        for (args in argVariants) {
+            val candidates = target.javaClass.methods.filter { it.name == method && it.parameterTypes.size == args.size }
+            for (m in candidates) {
+                try {
+                    m.isAccessible = true
+                    return m.invoke(target, *args.toTypedArray())
+                } catch (e: Throwable) { lastError = e }
+            }
+        }
+        throw lastError ?: NoSuchMethodException("no $method(${argVariants.firstOrNull()?.size ?: 0} args) overload matched")
+    }
+
+    private fun readClipboardText(): String {
+        return try {
+            val svc = clipboardService()
+            // (pkg, attributionTag, userId) -> (pkg, userId) -> (pkg) -> (pkg, attributionTag, deviceId, userId)
+            val clip = tryVariants(
+                svc, "getPrimaryClip",
+                listOf(
+                    listOf("android", null, 0),
+                    listOf("android", 0),
+                    listOf("android"),
+                    listOf("android", null, 0, 0),
+                ),
+            ) ?: return ""
+            val itemCount = clip.javaClass.getMethod("getItemCount").invoke(clip) as Int
+            if (itemCount == 0) return ""
+            val item = clip.javaClass.getMethod("getItemAt", Int::class.javaPrimitiveType).invoke(clip, 0)
+            val text = item.javaClass.getMethod("getText").invoke(item) as? CharSequence
+            if (text.isNullOrEmpty()) return ""
+            val timestamp = runCatching {
+                val desc = clip.javaClass.getMethod("getDescription").invoke(clip)
+                desc.javaClass.getMethod("getTimestamp").invoke(desc) as Long
+            }.getOrDefault(0L)
+            org.json.JSONObject().put("text", text.toString()).put("timestamp", timestamp).toString()
+        } catch (e: Throwable) {
+            "FAILED: ${controlError(e)}"
+        }
+    }
+
+    private fun writeClipboardText(text: String): String {
+        return try {
+            val svc = clipboardService()
+            val clipData = Class.forName("android.content.ClipData")
+                .getMethod("newPlainText", CharSequence::class.java, CharSequence::class.java)
+                .invoke(null, "Voltless", text)
+            tryVariants(
+                svc, "setPrimaryClip",
+                listOf(
+                    listOf(clipData, "android", null, 0),
+                    listOf(clipData, "android", 0),
+                    listOf(clipData, "android"),
+                    listOf(clipData, "android", null, 0, 0),
+                ),
+            )
+            "OK"
+        } catch (e: Throwable) {
+            "FAILED: ${controlError(e)}"
         }
     }
 
