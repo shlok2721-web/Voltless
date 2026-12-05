@@ -138,6 +138,22 @@ identity is verified the same way everywhere. On Bluetooth, both ends say `Hello
 - Received files go to `~/Downloads` on Linux (configurable) and `Downloads/Voltless` on
   Android (or a folder you choose). Name collisions get a numeric suffix; nothing is overwritten.
 
+### Clipboard sync
+
+- Copy on one device, paste on the other. It runs over its **own Bluetooth RFCOMM link** (never
+  Wi-Fi or the hotspot), separate from the file-transfer control channel, so it works without any
+  network and a large image can never delay a file transfer.
+- **Text** up to 200 KB and **images** up to 3 MB (PNG as-is; anything larger is re-encoded as
+  JPEG). A single small UTF-8 text file copied in the file manager is sent as text. Video and
+  other files are not synced.
+- The laptop has an **Auto-sync** switch and a **Send clipboard now** button on the main window.
+  Password-manager entries (`x-kde-passwordManagerHint`) are never sent automatically.
+- Android only lets an app read the clipboard while it is on screen. The phone therefore sends
+  automatically while Voltless is open, and otherwise through the notification's **Send
+  clipboard** button, **Share → Voltless** on selected text, or the in-app button. What the
+  laptop copies reaches the phone in the background.
+- Only the registered phone is served, and every clip is size-limited and SHA-256 verified.
+
 ### Connectivity
 
 - Persistent device identity: devices are recognised by a random UUID, never by MAC, SSID or IP,
@@ -426,6 +442,21 @@ form (`{"Accept":{"session_id":"…"}}`). The authoritative description is the m
 
 Older builds that don't know `HotspotStarting` ignore it safely.
 
+### Clipboard channel
+
+A second RFCOMM service, `7b1a9b5c-2b7e-4b9b-9b1a-7f3c1e2d4a02`, carries clipboard sync as
+newline-delimited JSON (described in `src/clipboard.rs`, mirrored by `clipboard/ClipProtocol.kt`).
+Either side may dial; both always listen.
+
+| Message | Direction | Purpose |
+|---|---|---|
+| `ClipHello` | both | First message: device ID, name, version. Checked against the registered phone |
+| `ClipMeta` | sender → receiver | `id`, `kind` (`text` / `image`), `mime` (`text/plain`, `image/png`, `image/jpeg`), `size`, `sha256`, `chunks`, `auto` |
+| `ClipChunk` | sender → receiver | `id`, `seq`, base64 data (12 KiB raw per chunk) |
+| `ClipAck` | receiver → sender | `ok` and a message; a sync-off receiver acks automatic clips as ignored |
+
+Limits: text ≤ 200 KB, image ≤ 3 MB. Anything else is refused with a `ClipAck`.
+
 ---
 
 ## Repository layout
@@ -435,6 +466,7 @@ Voltless-archbook-daemon/        Linux app (Rust, GTK4)
   src/main.rs                    GTK application and UI
   src/controller.rs              Link ladder, handshakes, both transfer flows
   src/bluetooth.rs               BlueZ RFCOMM profile, SDP lookup, direct channels
+  src/clipboard.rs  clipsync.rs  Clipboard sync: Bluetooth backend; GTK card + clipboard glue
   src/wifi.rs  wifi_control.rs   NetworkManager (nmcli) and the Wi-Fi control listener
   src/discovery.rs               mDNS advertise / discover
   src/identity.rs  keyring.rs    Persistent device IDs and Secret Service storage
@@ -444,6 +476,7 @@ Voltless-archbook-daemon/        Linux app (Rust, GTK4)
 Voltless-android-app/            Android app (Kotlin, Compose)
   protocol/                      ControlMsg and wire constants
   bluetooth/                     RFCOMM listener / connector, control channel
+  clipboard/                     Clipboard sync (own RFCOMM service)
   wifi/                          NSD advertise + discover, TCP control link
   hotspot/                       Shizuku bridge, privileged shell service, HotspotManager
   transfer/                      Framing, streaming upload / download, SHA-256

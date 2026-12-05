@@ -155,6 +155,104 @@ async fn is_plausible_phone(device: &Device) -> bool {
     }
 }
 
+
+/// Powers `adapter` on if it isn't already, then verifies it actually took
+/// effect -- BlueZ's `set_powered` can succeed at the D-Bus call level while
+/// the underlying radio is still coming up. Shared by the control channel
+/// and the clipboard channel (`clipboard.rs`).
+pub async fn ensure_adapter_powered(adapter: &Adapter) -> Result<()> {
+    if adapter.is_powered().await.unwrap_or(false) {
+        return Ok(());
+    }
+    if adapter.set_powered(true).await.is_err() {
+        // Usually a soft rfkill block (airplane mode / a hotkey).
+        let _ = tokio::process::Command::new("rfkill")
+            .args(["unblock", "bluetooth"])
+            .status()
+            .await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        adapter
+            .set_powered(true)
+            .await
+            .context("failed to power on the Bluetooth adapter (check permissions / rfkill)")?;
+    }
+    for _ in 0..24 {
+        if adapter.is_powered().await.unwrap_or(false) {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    Err(anyhow!(
+        "Bluetooth adapter did not report powered-on in time"
+    ))
+}
+
+/// Asks the phone's SDP server (L2CAP PSM 1) which RFCOMM channel(s) the
+/// service `uuid` lives on -- the same lookup `sdptool search` does, but
+/// without relying on BlueZ's cache. An empty list means the phone is
+/// reachable but is NOT advertising that service.
+pub async fn find_rfcomm_channels_for(addr: Address, uuid: Uuid) -> Result<Vec<u8>> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let sa = bluer::l2cap::SocketAddr::new(addr, bluer::AddressType::BrEdr, 1);
+    let mut s = tokio::time::timeout(Duration::from_secs(8), bluer::l2cap::Stream::connect(sa))
+        .await
+        .map_err(|_| anyhow!("SDP connect timed out"))?
+        .context("SDP connect failed")?;
+
+    let mut data: Vec<u8> = Vec::new();
+    let mut cont: Vec<u8> = Vec::new();
+    for tid in 1u16..=8 {
+        // ServiceSearchAttributeRequest for our 128-bit UUID, asking for
+        // the ProtocolDescriptorList (attribute 0x0004) only.
+        let mut params: Vec<u8> = vec![0x35, 0x11, 0x1C];
+        params.extend_from_slice(uuid.as_bytes());
+        params.extend_from_slice(&[0x02, 0x00]); // max attribute bytes
+        params.extend_from_slice(&[0x35, 0x03, 0x09, 0x00, 0x04]);
+        params.push(cont.len() as u8);
+        params.extend_from_slice(&cont);
+        let mut pdu = vec![0x06];
+        pdu.extend_from_slice(&tid.to_be_bytes());
+        pdu.extend_from_slice(&(params.len() as u16).to_be_bytes());
+        pdu.extend_from_slice(&params);
+        s.write_all(&pdu).await?;
+
+        let mut buf = vec![0u8; 4096];
+        let n = tokio::time::timeout(Duration::from_secs(5), s.read(&mut buf))
+            .await
+            .map_err(|_| anyhow!("SDP reply timed out"))??;
+        buf.truncate(n);
+        if n < 7 || buf[0] != 0x07 {
+            return Err(anyhow!(
+                "unexpected SDP reply (pdu 0x{:02x}, {n} bytes)",
+                buf.first().copied().unwrap_or(0)
+            ));
+        }
+        let list_len = u16::from_be_bytes([buf[5], buf[6]]) as usize;
+        let end = (7 + list_len).min(buf.len());
+        data.extend_from_slice(&buf[7..end]);
+        let cont_len = buf.get(end).copied().unwrap_or(0) as usize;
+        if cont_len == 0 {
+            break;
+        }
+        cont = buf[end + 1..(end + 1 + cont_len).min(buf.len())].to_vec();
+    }
+
+    // Within the record: UUID16 0x0003 (RFCOMM) followed by uint8 channel.
+    let mut channels = Vec::new();
+    for w in data.windows(5) {
+        if w[0] == 0x19
+            && w[1] == 0x00
+            && w[2] == 0x03
+            && w[3] == 0x08
+            && !channels.contains(&w[4])
+        {
+            channels.push(w[4]);
+        }
+    }
+    Ok(channels)
+}
+
+
 impl BtControl {
     pub async fn new() -> Result<Self> {
         let session = Session::new()
@@ -196,30 +294,7 @@ impl BtControl {
     /// took effect -- BlueZ's `set_powered` can succeed at the D-Bus call
     /// level while the underlying radio is still coming up.
     pub async fn ensure_powered(&self) -> Result<()> {
-        if self.adapter.is_powered().await.unwrap_or(false) {
-            return Ok(());
-        }
-        if self.adapter.set_powered(true).await.is_err() {
-            // Usually a soft rfkill block (airplane mode / a hotkey).
-            let _ = tokio::process::Command::new("rfkill")
-                .args(["unblock", "bluetooth"])
-                .status()
-                .await;
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            self.adapter
-                .set_powered(true)
-                .await
-                .context("failed to power on the Bluetooth adapter (check permissions / rfkill)")?;
-        }
-        for _ in 0..24 {
-            if self.adapter.is_powered().await.unwrap_or(false) {
-                return Ok(());
-            }
-            tokio::time::sleep(Duration::from_millis(250)).await;
-        }
-        Err(anyhow!(
-            "Bluetooth adapter did not report powered-on in time"
-        ))
+        ensure_adapter_powered(&self.adapter).await
     }
 
     /// Lists bonded/paired devices, for the one-time "which phone is this"
@@ -376,64 +451,7 @@ impl BtControl {
     /// reachable but is NOT advertising the Voltless service (the app's
     /// Bluetooth listener isn't running).
     pub async fn find_rfcomm_channels(&self, addr: Address) -> Result<Vec<u8>> {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let sa = bluer::l2cap::SocketAddr::new(addr, bluer::AddressType::BrEdr, 1);
-        let mut s = tokio::time::timeout(Duration::from_secs(8), bluer::l2cap::Stream::connect(sa))
-            .await
-            .map_err(|_| anyhow!("SDP connect timed out"))?
-            .context("SDP connect failed")?;
-
-        let mut data: Vec<u8> = Vec::new();
-        let mut cont: Vec<u8> = Vec::new();
-        for tid in 1u16..=8 {
-            // ServiceSearchAttributeRequest for our 128-bit UUID, asking for
-            // the ProtocolDescriptorList (attribute 0x0004) only.
-            let mut params: Vec<u8> = vec![0x35, 0x11, 0x1C];
-            params.extend_from_slice(CONTROL_UUID.as_bytes());
-            params.extend_from_slice(&[0x02, 0x00]); // max attribute bytes
-            params.extend_from_slice(&[0x35, 0x03, 0x09, 0x00, 0x04]);
-            params.push(cont.len() as u8);
-            params.extend_from_slice(&cont);
-            let mut pdu = vec![0x06];
-            pdu.extend_from_slice(&tid.to_be_bytes());
-            pdu.extend_from_slice(&(params.len() as u16).to_be_bytes());
-            pdu.extend_from_slice(&params);
-            s.write_all(&pdu).await?;
-
-            let mut buf = vec![0u8; 4096];
-            let n = tokio::time::timeout(Duration::from_secs(5), s.read(&mut buf))
-                .await
-                .map_err(|_| anyhow!("SDP reply timed out"))??;
-            buf.truncate(n);
-            if n < 7 || buf[0] != 0x07 {
-                return Err(anyhow!(
-                    "unexpected SDP reply (pdu 0x{:02x}, {n} bytes)",
-                    buf.first().copied().unwrap_or(0)
-                ));
-            }
-            let list_len = u16::from_be_bytes([buf[5], buf[6]]) as usize;
-            let end = (7 + list_len).min(buf.len());
-            data.extend_from_slice(&buf[7..end]);
-            let cont_len = buf.get(end).copied().unwrap_or(0) as usize;
-            if cont_len == 0 {
-                break;
-            }
-            cont = buf[end + 1..(end + 1 + cont_len).min(buf.len())].to_vec();
-        }
-
-        // Within the record: UUID16 0x0003 (RFCOMM) followed by uint8 channel.
-        let mut channels = Vec::new();
-        for w in data.windows(5) {
-            if w[0] == 0x19
-                && w[1] == 0x00
-                && w[2] == 0x03
-                && w[3] == 0x08
-                && !channels.contains(&w[4])
-            {
-                channels.push(w[4]);
-            }
-        }
-        Ok(channels)
+        find_rfcomm_channels_for(addr, CONTROL_UUID).await
     }
 
     /// Opens a raw RFCOMM socket straight to `addr` on `channel`, exactly

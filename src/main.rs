@@ -9,6 +9,8 @@ use std::rc::Rc;
 use tokio::sync::mpsc;
 
 mod bluetooth;
+mod clipboard;
+mod clipsync;
 mod controller;
 mod discovery;
 mod identity;
@@ -754,7 +756,7 @@ fn build_ui(app: &Application) {
         .application(app)
         .title("Voltless")
         .default_width(460)
-        .default_height(620)
+        .default_height(740)
         .build();
     window.set_size_request(380, -1);
     window.add_css_class("voltless-window");
@@ -880,6 +882,9 @@ fn build_ui(app: &Application) {
     transfer_card.append(&progress);
     transfer_card.append(&status_row);
     root.append(&transfer_card);
+
+    // --- Clipboard sync card (Bluetooth-only; see clipboard.rs / clipsync.rs).
+    clipsync::install(&root);
 
     // --- Primary actions.
     let btn_row = GtkBox::new(Orientation::Horizontal, 10);

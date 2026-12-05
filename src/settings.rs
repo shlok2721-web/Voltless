@@ -7,7 +7,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {
     /// Folder received files are saved to. `None` = `~/Downloads`.
     #[serde(default)]
@@ -15,6 +15,24 @@ pub struct Settings {
     /// Manually configured phone Bluetooth address (`AA:BB:CC:DD:EE:FF`).
     #[serde(default)]
     pub bt_mac: Option<String>,
+    /// Automatic clipboard sync with the phone (over Bluetooth). The
+    /// "Send clipboard now" button works regardless of this.
+    #[serde(default = "default_true")]
+    pub clipboard_sync: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            save_dir: None,
+            bt_mac: None,
+            clipboard_sync: true,
+        }
+    }
 }
 
 fn path() -> PathBuf {
