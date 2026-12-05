@@ -188,6 +188,22 @@ fun HomeScreen(
                     Spacer(Modifier.width(8.dp))
                     Text("Send clipboard now")
                 }
+                val overlayOk by androidx.compose.runtime.produceState(android.provider.Settings.canDrawOverlays(ctx)) {
+                    while (true) { value = android.provider.Settings.canDrawOverlays(ctx); delay(1500) }
+                }
+                if (clipPriv != ShizukuStatus.READY && !overlayOk) {
+                    OutlinedButton(
+                        onClick = {
+                            ctx.startActivity(
+                                android.content.Intent(
+                                    android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                    android.net.Uri.parse("package:${ctx.packageName}"),
+                                ).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK),
+                            )
+                        },
+                        modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                    ) { Text("Allow background clipboard sync") }
+                }
                 Text(
                     if (clipPriv == ShizukuStatus.READY) {
                         "Privileged access is on, so copies made anywhere on the phone are sent right away, not just while " +
@@ -195,10 +211,17 @@ fun HomeScreen(
                             "button, or Share > Voltless on selected text. Anything the laptop copies is applied to this " +
                             "phone at any time."
                     } else {
-                        "Android only lets an app read the clipboard while it is open, so copies are sent automatically while Voltless is on screen. " +
-                            "From other apps use the notification's Send clipboard button, or Share > Voltless on selected text. " +
-                            "Anything the laptop copies is applied to this phone at any time. Turn on Privileged access in " +
-                            "Settings for background copies to sync immediately too."
+                        if (overlayOk) {
+                            "Copies in other apps are picked up automatically: Voltless flashes an invisible window for a " +
+                                "moment to read them (Android only lets the focused app read the clipboard). The notification's " +
+                                "Send clipboard button and Share > Voltless also work. Anything the laptop copies is applied to " +
+                                "this phone at any time."
+                        } else {
+                            "Android only lets an app read the clipboard while it is open. Tap “Allow background clipboard sync” " +
+                                "and enable “Display over other apps” so copies in other apps are sent automatically. Until " +
+                                "then use the notification's Send clipboard button, or Share > Voltless on selected text. " +
+                                "Anything the laptop copies is applied to this phone at any time."
+                        }
                     },
                     style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(top = 10.dp),

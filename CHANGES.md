@@ -28,3 +28,95 @@ Nothing was built or compiled. Please build both projects and watch for compile 
 ## Known limits
 - Android 10+ blocks background clipboard reads, so phone->laptop auto-sync only works while the app is focused, via the share/notification action, or with the privileged (Shizuku-style) reader set up.
 - Both devices must be re-paired/registered as before; the phone app must be updated too, since the clipboard service lives in the new APK.
+
+## Round 2: background running and "Connection timed out (os error 110)"
+- **Keeps running without a window (Linux):** closing the window now only hides it; the Bluetooth/Wi-Fi/clipboard backend keeps going. Launching the program again brings the window back instead of starting a second backend. Quit with Ctrl+Q.
+- **`airdrop-lan --background`** starts with no window (for autostart). `tools/voltless-autostart.desktop` is a ready autostart entry (copy to `~/.config/autostart/`). In this mode the software (cairo) renderer is used to save memory.
+- **Lower RAM:** the main backend runtime uses 2 worker threads (was one per CPU core, 12 on a 5600H), the clipboard runtime 1; idle helper threads exit after 2 s.
+- **Error 110 fix:** TCP keepalive (first probe 25 s, then every 10 s, 3 misses) and a 45 s user timeout on the Wi-Fi control sockets, so a vanished phone is noticed in about a minute. `socket2` was added to `Cargo.toml` (it is already a dependency of tokio).
+- **Automatic reconnect:** after a drop the laptop reconnects by itself in the background (30 s, 60 s, 2 min, then every 5 min), never during a transfer.
+- Not done: no system-tray icon (needs an extra dependency and varies by desktop). Use the autostart entry; the window reopens by launching the app again.
+
+---
+
+## Round 3: real low-RAM background mode
+
+**Measured by you:** hiding the window still used ~150 MB, the same as the
+open window. GTK, the renderer, fonts, the icon theme and the widget tree stay
+resident while a window is only hidden, so hiding could never fix it.
+
+### What changed
+
+- **`airdrop-lan --background` is now a separate GTK-free daemon**
+  (`src/daemon.rs`). It runs the same controller (Bluetooth, Wi-Fi, transfers)
+  and the same clipboard backend, on one small runtime, and never initialises
+  GTK or GDK.
+- **Closing the window hands over to the daemon.** `main.rs` re-executes the
+  program as `--background` (same PID, fresh memory). If a transfer is running
+  it hides the window and hands over once the transfer ends.
+- **Opening the app again stops the daemon first** and then starts the window.
+  `src/instance.rs` does this over a small Unix socket
+  (`$XDG_RUNTIME_DIR/airdrop-lan.sock`), so only one process ever owns the
+  Bluetooth profiles and port 51118. Launching a second window just raises the
+  first, as before.
+- **Ctrl+Q** quits completely (no daemon afterwards).
+- **Clipboard in the daemon** uses command-line tools instead of GDK:
+  `wl-paste`/`wl-copy` (package `wl-clipboard`) on Wayland, `xclip` on X11.
+  Changes are pushed by `wl-paste --watch` where the compositor supports it
+  (KDE, wlroots) and polled every 2.5 s otherwise (GNOME, X11).
+- Received files raise a desktop notification through `notify-send` if present.
+
+### Behaviour differences in background mode
+
+- Images over 3 MB are not synced (the window recompresses them; the daemon has
+  no image library). Text, small images and a single small text file all work.
+- No clipboard tool installed: file transfer still works, clipboard sync is off,
+  and a line on stderr says what to install.
+- The window and the daemon restart the phone link when they swap (a second or
+  two), so do not expect an open Bluetooth connection to survive the swap.
+
+### Not verified
+
+Nothing was built or measured here. Check with:
+
+    airdrop-lan --background &
+    ps -o rss,cmd -p $(pgrep -f 'airdrop-lan --background')
+
+---
+
+## Round 4: Android clipboard in the background (the way KDE Connect / Join do it)
+
+**Problem:** since Android 10 an app can only *read* the clipboard while it has
+window focus. Voltless only synced in the background if the privileged
+(Shizuku-style) server was running; otherwise copies in other apps were never
+sent.
+
+**What other projects do** ([KDE Connect](https://discuss.kde.org/t/kde-connect-clipboard-sync/6422),
+[Join](https://joaoapps.com/AutoApps/Help/Info/com.joaomgcd.join/android_10_read_logs.html)):
+the app is still *told* that the clipboard changed (only reading is blocked),
+and it holds "Display over other apps" (a one-time permission), which lets it
+start a briefly focused invisible activity from the background. That activity
+reads the clipboard and closes. (They also ask for READ_LOGS via adb; I could
+not read their source to see exactly what for, so I did not copy that part.)
+
+**What changed**
+- `AndroidManifest.xml`: `SYSTEM_ALERT_WINDOW`.
+- `ClipManager`: registers a clipboard-changed listener while the service runs.
+  On a change (app not focused, sync on, no privileged server, not our own
+  write, screen on) it waits 300 ms and starts `ClipboardSendActivity` with
+  `EXTRA_AUTO`. Without the overlay permission it shows a status line instead.
+- `ClipboardSendActivity`: with `EXTRA_AUTO` it runs the normal automatic-sync
+  path (`onAppFocused`), quietly, then finishes.
+- `MainActivity`: tells `ClipManager` when Voltless has focus so the two paths
+  never both fire.
+- Home screen: "Allow background clipboard sync" button opens the overlay
+  permission page; the explanatory text follows the permission state.
+
+**One-time setup on the phone:** tap that button and enable the permission, or
+`adb shell appops set moe.shizuku.privileged.api.voltless SYSTEM_ALERT_WINDOW allow`.
+On OnePlus also set the app's battery usage to *Unrestricted* and allow
+auto-start, otherwise the service (and the listener) gets killed.
+
+**Not verified:** not built or run. Android 14+ tightened background activity
+starts; the overlay permission is documented as an exemption, but I could not
+test it on your phone. If copies still do not sync, tell me your Android version.

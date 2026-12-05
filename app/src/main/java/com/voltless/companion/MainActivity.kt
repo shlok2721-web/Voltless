@@ -102,6 +102,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
+        Core.clip.appFocused = hasFocus
         if (hasFocus) Core.clip.onAppFocused(this)
     }
 

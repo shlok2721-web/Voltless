@@ -22,12 +22,20 @@ class ClipboardSendActivity : Activity() {
         super.onWindowFocusChanged(hasFocus)
         if (!hasFocus || handled) return
         handled = true
-        if (!Perms.bluetoothGranted(this)) {
+        if (intent?.getBooleanExtra(EXTRA_AUTO, false) == true) {
+            // Started by a clipboard change in the background: quiet, same rules as automatic sync.
+            if (Perms.bluetoothGranted(this)) Core.clip.onAppFocused(this)
+        } else if (!Perms.bluetoothGranted(this)) {
             android.widget.Toast.makeText(this, "Open Voltless and grant the Bluetooth permission first.", android.widget.Toast.LENGTH_LONG).show()
         } else {
             Core.clip.sendCurrentClipboard(this, toast = true)
         }
         finish()
         overridePendingTransition(0, 0)
+    }
+
+    companion object {
+        /** Set when the activity was started automatically by a clipboard change rather than by the user. */
+        const val EXTRA_AUTO = "auto"
     }
 }

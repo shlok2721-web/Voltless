@@ -6,10 +6,14 @@ import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothServerSocket
 import android.bluetooth.BluetoothSocket
+import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
+import android.provider.Settings
 import android.util.Log
 import android.widget.Toast
 import com.voltless.companion.bluetooth.BtManager
@@ -94,6 +98,10 @@ class ClipManager(
     @Volatile private var lastTimestamp = 0L
     @Volatile private var ignoreUntil = 0L
     @Volatile private var lastRetrySha: String? = null
+    /** True while Voltless has window focus; then MainActivity's own listener handles copies and we stay out of the way. */
+    @Volatile var appFocused = false
+    private var changeListener: ClipboardManager.OnPrimaryClipChangedListener? = null
+    private val launchReader = Runnable { launchFocusedReader() }
 
     private class OutItem(val payload: ClipPayload, val toast: Boolean)
 
@@ -178,6 +186,7 @@ class ClipManager(
      * repeatedly; a no-op once already running.
      */
     fun startBackgroundWatch() {
+        registerChangeListener()
         if (watcherJob?.isActive == true) return
         watcherJob = scope.launch(Dispatchers.Default) {
             while (isActive) {
@@ -188,7 +197,68 @@ class ClipManager(
         }
     }
 
-    fun stopBackgroundWatch() { watcherJob?.cancel(); watcherJob = null }
+    fun stopBackgroundWatch() {
+        watcherJob?.cancel(); watcherJob = null
+        unregisterChangeListener()
+    }
+
+    // ------------------------------------------------------------------ background trigger (no privileged access)
+
+    /**
+     * Android still tells a background app THAT the clipboard changed (only reading it is blocked). So when it does,
+     * briefly start the invisible [ClipboardSendActivity]: as the focused app it may read the clipboard, hands the
+     * text to [onAppFocused] and closes. Starting an activity from the background is allowed because the app holds
+     * "Display over other apps". This is how KDE Connect and Join sync in the background without root or Shizuku.
+     */
+    private fun registerChangeListener() {
+        mainHandler.post {
+            if (changeListener != null) return@post
+            val cm = ctx.getSystemService(ClipboardManager::class.java) ?: return@post
+            val l = ClipboardManager.OnPrimaryClipChangedListener { onClipChangedInBackground() }
+            changeListener = l
+            cm.addPrimaryClipChangedListener(l)
+        }
+    }
+
+    private fun unregisterChangeListener() {
+        mainHandler.post {
+            changeListener?.let { ctx.getSystemService(ClipboardManager::class.java)?.removePrimaryClipChangedListener(it) }
+            changeListener = null
+            mainHandler.removeCallbacks(launchReader)
+        }
+    }
+
+    private fun onClipChangedInBackground() {
+        if (appFocused) return
+        if (!prefs.clipSync.value || !prefs.hasPeer()) return
+        // With privileged access the poller already sees every copy.
+        if (ShizukuBridge.status.value == ShizukuStatus.READY) return
+        if (System.currentTimeMillis() < ignoreUntil) return
+        val ts = ClipboardAccess.clipTimestamp(ctx)
+        if (ts != 0L && ts == lastTimestamp) return
+        // Copying often fires several callbacks in a row: act once, shortly after the last.
+        mainHandler.removeCallbacks(launchReader)
+        mainHandler.postDelayed(launchReader, READER_DELAY_MS)
+    }
+
+    private fun launchFocusedReader() {
+        if (appFocused) return
+        val pm = ctx.getSystemService(PowerManager::class.java)
+        if (pm != null && !pm.isInteractive) return // screen off: nothing was copied by the user just now
+        if (!Settings.canDrawOverlays(ctx)) {
+            setStatus("Allow “Display over other apps” for Voltless so copies in other apps sync in the background.", true)
+            return
+        }
+        try {
+            ctx.startActivity(
+                Intent(ctx, ClipboardSendActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
+                    .putExtra(ClipboardSendActivity.EXTRA_AUTO, true),
+            )
+        } catch (e: Exception) {
+            Log.w(TAG, "could not start the clipboard reader: ${e.message}")
+        }
+    }
 
     private suspend fun pollPrivilegedClipboard() {
         if (System.currentTimeMillis() < ignoreUntil) return // ours, just applied; don't bounce it right back
@@ -647,6 +717,8 @@ class ClipManager(
         const val HELLO_TIMEOUT_MS = 10_000L
         /** Poll interval while a file transfer owns the radios and a clip is waiting. */
         const val TRANSFER_WAIT_MS = 3_000L
+        /** Quiet time after the last clipboard-changed callback before the reader is started. */
+        const val READER_DELAY_MS = 300L
         /** Failed dials in a row before a queued clip is given up on (back-off 6, 12, 24, 48 s in between). */
         const val MAX_FAILURES = 5
         /** How often to poll the privileged clipboard reader while sync is on and it's ready. Cheap: a single short
