@@ -650,7 +650,14 @@ async fn run_link(stream: RfcommStream, id: u64, ctx: LinkCtx) {
         auth_tx,
         ack_tx,
     );
-    let writer_fut = writer_loop(writer.clone(), ctx.clone(), out_rx, auth_rx, ack_rx, unsent.clone());
+    let writer_fut = writer_loop(
+        writer.clone(),
+        ctx.clone(),
+        out_rx,
+        auth_rx,
+        ack_rx,
+        unsent.clone(),
+    );
 
     // Both halves run concurrently so a big incoming clip can never deadlock
     // against a big outgoing one. Either ending tears the link down.
@@ -664,7 +671,10 @@ async fn run_link(stream: RfcommStream, id: u64, ctx: LinkCtx) {
             .send(ClipEvent::Error(format!("Clipboard link closed: {e:#}")));
     }
     let leftover = unsent.lock().ok().and_then(|mut g| g.take());
-    let _ = ctx.hub_tx.send(HubMsg::LinkDown { id, unsent: leftover });
+    let _ = ctx.hub_tx.send(HubMsg::LinkDown {
+        id,
+        unsent: leftover,
+    });
 }
 
 async fn writer_loop(
@@ -700,7 +710,8 @@ async fn writer_loop(
         let id = Uuid::new_v4().to_string();
         write_payload(&writer, &id, &payload).await?;
 
-        let limit = ACK_BASE_TIMEOUT + Duration::from_secs((payload.data.len() / (30 * 1024)) as u64);
+        let limit =
+            ACK_BASE_TIMEOUT + Duration::from_secs((payload.data.len() / (30 * 1024)) as u64);
         let deadline = Instant::now() + limit;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
@@ -1011,7 +1022,10 @@ fn validate_meta(
     if size as usize > cap {
         return Err(match kind {
             ClipKind::Text => format!("text is larger than {} KB", MAX_TEXT_BYTES / 1024),
-            ClipKind::Image => format!("image is larger than {} MB", MAX_IMAGE_BYTES / (1024 * 1024)),
+            ClipKind::Image => format!(
+                "image is larger than {} MB",
+                MAX_IMAGE_BYTES / (1024 * 1024)
+            ),
         });
     }
     let mime_ok = match kind {
@@ -1083,7 +1097,9 @@ mod tests {
     fn meta_validation() {
         let sha = "0".repeat(64);
         assert!(validate_meta("text", "text/plain", 10, 1, &sha).is_ok());
-        assert!(validate_meta("text", "text/plain", (MAX_TEXT_BYTES + 1) as u64, 20, &sha).is_err());
+        assert!(
+            validate_meta("text", "text/plain", (MAX_TEXT_BYTES + 1) as u64, 20, &sha).is_err()
+        );
         assert!(validate_meta("image", "image/gif", 10, 1, &sha).is_err());
         assert!(validate_meta("video", "video/mp4", 10, 1, &sha).is_err());
         assert!(validate_meta("text", "text/plain", 10, 0, &sha).is_err());
