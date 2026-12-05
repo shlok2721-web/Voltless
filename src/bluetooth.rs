@@ -519,9 +519,8 @@ impl BtControl {
         with_bt_dial(async {
             match tokio::time::timeout(Duration::from_secs(5), RfcommStream::connect(sa)).await {
                 Err(_) => Err(anyhow!("RFCOMM channel {channel} timed out")),
-                Ok(Err(e)) => {
-                    Err(anyhow::Error::new(e).context(format!("RFCOMM channel {channel} refused")))
-                }
+                Ok(Err(e)) => Err(anyhow::Error::new(e)
+                    .context(format!("RFCOMM channel {channel} refused"))),
                 Ok(Ok(stream)) => Ok(stream),
             }
         })

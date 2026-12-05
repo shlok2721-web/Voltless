@@ -36,3 +36,48 @@ Nothing was built or compiled. Please build both projects and watch for compile 
 - **Error 110 fix:** TCP keepalive (first probe 25 s, then every 10 s, 3 misses) and a 45 s user timeout on the Wi-Fi control sockets, so a vanished phone is noticed in about a minute. `socket2` was added to `Cargo.toml` (it is already a dependency of tokio).
 - **Automatic reconnect:** after a drop the laptop reconnects by itself in the background (30 s, 60 s, 2 min, then every 5 min), never during a transfer.
 - Not done: no system-tray icon (needs an extra dependency and varies by desktop). Use the autostart entry; the window reopens by launching the app again.
+
+---
+
+## Round 3: real low-RAM background mode
+
+**Measured by you:** hiding the window still used ~150 MB, the same as the
+open window. GTK, the renderer, fonts, the icon theme and the widget tree stay
+resident while a window is only hidden, so hiding could never fix it.
+
+### What changed
+
+- **`airdrop-lan --background` is now a separate GTK-free daemon**
+  (`src/daemon.rs`). It runs the same controller (Bluetooth, Wi-Fi, transfers)
+  and the same clipboard backend, on one small runtime, and never initialises
+  GTK or GDK.
+- **Closing the window hands over to the daemon.** `main.rs` re-executes the
+  program as `--background` (same PID, fresh memory). If a transfer is running
+  it hides the window and hands over once the transfer ends.
+- **Opening the app again stops the daemon first** and then starts the window.
+  `src/instance.rs` does this over a small Unix socket
+  (`$XDG_RUNTIME_DIR/airdrop-lan.sock`), so only one process ever owns the
+  Bluetooth profiles and port 51118. Launching a second window just raises the
+  first, as before.
+- **Ctrl+Q** quits completely (no daemon afterwards).
+- **Clipboard in the daemon** uses command-line tools instead of GDK:
+  `wl-paste`/`wl-copy` (package `wl-clipboard`) on Wayland, `xclip` on X11.
+  Changes are pushed by `wl-paste --watch` where the compositor supports it
+  (KDE, wlroots) and polled every 2.5 s otherwise (GNOME, X11).
+- Received files raise a desktop notification through `notify-send` if present.
+
+### Behaviour differences in background mode
+
+- Images over 3 MB are not synced (the window recompresses them; the daemon has
+  no image library). Text, small images and a single small text file all work.
+- No clipboard tool installed: file transfer still works, clipboard sync is off,
+  and a line on stderr says what to install.
+- The window and the daemon restart the phone link when they swap (a second or
+  two), so do not expect an open Bluetooth connection to survive the swap.
+
+### Not verified
+
+Nothing was built or measured here. Check with:
+
+    airdrop-lan --background &
+    ps -o rss,cmd -p $(pgrep -f 'airdrop-lan --background')

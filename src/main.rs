@@ -12,8 +12,10 @@ mod bluetooth;
 mod clipboard;
 mod clipsync;
 mod controller;
+mod daemon;
 mod discovery;
 mod identity;
+mod instance;
 mod keyring;
 mod protocol;
 mod settings;
@@ -497,41 +499,50 @@ fn install_icon() {
 }
 
 fn main() -> glib::ExitCode {
-    // `--background` (or `--hidden`): start with no window, e.g. from autostart.
-    let background = std::env::args().any(|a| a == "--background" || a == "--hidden");
-    if background && std::env::var_os("GSK_RENDERER").is_none() {
-        // Software rendering needs far less memory than a GPU context, and a
-        // mostly hidden window does not need the GPU. (Safe: still single-threaded.)
-        std::env::set_var("GSK_RENDERER", "cairo");
+    // `--background` (or `--hidden`/`--daemon`): the backend only, with no GTK
+    // at all (see daemon.rs). This is what autostart runs, and what the window
+    // hands over to when it is closed.
+    let background = std::env::args().any(|a| a == "--background" || a == "--hidden" || a == "--daemon");
+    if background {
+        return if daemon::run() == 0 {
+            glib::ExitCode::SUCCESS
+        } else {
+            glib::ExitCode::FAILURE
+        };
+    }
+
+    // Window mode. If the background daemon is running it owns the phone link:
+    // ask it to leave (and wait for it) before taking over. If another window
+    // is already open, GApplication below just raises that one.
+    if instance::claim(instance::Role::Gui) == instance::Claim::Free {
+        instance::serve(instance::Role::Gui);
     }
 
     let app = Application::builder()
         .application_id("dev.local.airdrop-lan")
         .build();
 
-    // Closing the window only hides it: the Bluetooth/Wi-Fi/clipboard backend
-    // must keep running, otherwise transfers and clipboard sync stop the moment
-    // the window goes away. Quit with Ctrl+Q (or kill the process).
-    std::mem::forget(app.hold());
-
+    // Ctrl+Q quits for good (no background daemon afterwards). Closing the
+    // window instead hands the phone link to the light daemon.
     let quit = gio::SimpleAction::new("quit", None);
     {
         let app = app.clone();
-        quit.connect_activate(move |_, _| app.quit());
+        quit.connect_activate(move |_, _| {
+            instance::cleanup();
+            app.quit();
+        });
     }
     app.add_action(&quit);
     app.set_accels_for_action("app.quit", &["<Primary>q"]);
 
     app.connect_activate(move |app| {
-        // Launching the program again (menu entry, second `airdrop-lan`) just
-        // brings the existing window back instead of starting a second backend.
         if let Some(win) = MAIN_WINDOW.with(|w| w.borrow().clone()) {
             win.present();
             return;
         }
         load_css();
         install_icon();
-        let win = build_ui(app, !background);
+        let win = build_ui(app, true);
         MAIN_WINDOW.with(|w| *w.borrow_mut() = Some(win));
     });
     // Our own flags are handled above; GApplication must not see them.
@@ -573,6 +584,12 @@ thread_local! {
     static PROVIDER: RefCell<Option<CssProvider>> = const { RefCell::new(None) };
     /// The one main window, kept alive (hidden) after "close".
     static MAIN_WINDOW: RefCell<Option<ApplicationWindow>> = const { RefCell::new(None) };
+}
+
+/// Replaces this process with the background daemon. Returns only on failure.
+fn hand_over_to_daemon() {
+    let err = instance::exec_daemon();
+    eprintln!("airdrop-lan: could not start the background daemon: {err}");
 }
 
 /// Where the chosen appearance is remembered (separate from settings.json so
@@ -1117,8 +1134,29 @@ fn build_ui(app: &Application, show: bool) -> ApplicationWindow {
         }
     });
 
-    // The close button hides the window; the backend keeps running.
+    // Closing the window must not stop transfers or clipboard sync, but this
+    // process carries GTK (~150 MB). Hand over to the light background daemon
+    // instead: the same program re-executed without a GUI. If a transfer is
+    // running right now, hide the window and hand over once it finishes.
     window.connect_close_request(|w| {
+        if bluetooth::TRANSFER_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
+            w.set_visible(false);
+            let window = w.clone();
+            glib::timeout_add_seconds_local(2, move || {
+                // Reopened in the meantime: stay as the window.
+                if window.is_visible() {
+                    return glib::ControlFlow::Break;
+                }
+                if bluetooth::TRANSFER_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
+                    return glib::ControlFlow::Continue;
+                }
+                hand_over_to_daemon();
+                glib::ControlFlow::Break
+            });
+            return glib::Propagation::Stop;
+        }
+        hand_over_to_daemon();
+        // Only reached if the hand-over failed: keep running, hidden.
         w.set_visible(false);
         glib::Propagation::Stop
     });

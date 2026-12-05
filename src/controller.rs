@@ -754,8 +754,7 @@ async fn bt_direct_link(
         }
     };
     let advertised = order.len();
-    let last_good =
-        crate::bluetooth::LAST_CONTROL_CHANNEL.load(std::sync::atomic::Ordering::Relaxed);
+    let last_good = crate::bluetooth::LAST_CONTROL_CHANNEL.load(std::sync::atomic::Ordering::Relaxed);
     if last_good != 0 && !order.contains(&last_good) {
         order.push(last_good);
     }
@@ -769,11 +768,7 @@ async fn bt_direct_link(
         .unwrap_or_default();
         let _ = ui_tx.send(UiEvent::Status(format!(
             "Probing RFCOMM channels 1..={PROBE_MAX_CHANNEL}{}",
-            if sdp_answered {
-                " (SDP reported none)"
-            } else {
-                ""
-            }
+            if sdp_answered { " (SDP reported none)" } else { "" }
         )));
         for ch in 1..=PROBE_MAX_CHANNEL {
             if !order.contains(&ch) && !clip.contains(&ch) {
@@ -1543,8 +1538,7 @@ async fn connect_to_phone(
                     // phone on the same Wi-Fi are often lost while its radio wakes up, and giving
                     // up here makes the phone start a hotspot it did not need.
                     if let Some(stream) =
-                        connect_with_retries(&endpoint, SHARED_NET_CONNECT_WINDOW, cancel_rx)
-                            .await?
+                        connect_with_retries(&endpoint, SHARED_NET_CONNECT_WINDOW, cancel_rx).await?
                     {
                         return Ok(stream);
                     }
