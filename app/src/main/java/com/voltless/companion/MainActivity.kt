@@ -96,6 +96,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onPause() {
+        Core.clip.appFocused = false
         getSystemService(ClipboardManager::class.java)?.removePrimaryClipChangedListener(clipListener)
         super.onPause()
     }

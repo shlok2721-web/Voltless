@@ -120,3 +120,26 @@ auto-start, otherwise the service (and the listener) gets killed.
 **Not verified:** not built or run. Android 14+ tightened background activity
 starts; the overlay permission is documented as an exemption, but I could not
 test it on your phone. If copies still do not sync, tell me your Android version.
+
+### Round 4b: fixes after your logcat
+
+Your log showed the invisible reader window getting focus for ~36 ms and then
+closing, with nothing logged when copying in other apps. Likely causes, fixed:
+
+- **Focus not registered yet.** The reader finished instantly; Android often
+  refuses the clipboard read for the first few milliseconds of focus. The
+  reader now stays up to ~1 s, retrying every 120 ms until the read is allowed
+  (`ReadResult.Denied`, `ClipManager.onAppFocused` now returns whether it is done).
+- **Privileged "ready" skipped the new path.** The listener ignored copies when
+  Privileged access showed READY, but READY does not mean it can read the
+  clipboard (plain shell cannot). It now skips only if the privileged reader
+  returned real clipboard data in the last 10 s.
+- **Silent failures.** Every decision is now logged under the tag `VoltlessClip`:
+
+      adb logcat -s VoltlessClip:V
+
+  Copy something in another app and you should see "clipboard changed", then
+  either "ignored: <reason>" or "starting the clipboard reader".
+  "cannot start the reader: 'Display over other apps' is not allowed" means
+  the permission is still off.
+- `appFocused` is also cleared in `MainActivity.onPause`.

@@ -41,6 +41,8 @@ object ClipboardAccess {
         class Ok(val payload: ClipPayload) : ReadResult()
         /** Nothing on the clipboard. */
         object Empty : ReadResult()
+        /** Something is on the clipboard but Android refused to hand it over (we are not focused yet). */
+        object Denied : ReadResult()
         /** Deliberately not synced (sensitive content, or unsupported content during automatic sync). */
         object Skip : ReadResult()
         class Error(val message: String) : ReadResult()
@@ -57,8 +59,8 @@ object ClipboardAccess {
         val clip = try {
             cm.primaryClip
         } catch (e: SecurityException) {
-            return ReadResult.Error("Android did not allow reading the clipboard. Open Voltless and try again.")
-        } ?: return ReadResult.Empty
+            return ReadResult.Denied
+        } ?: return if (desc.mimeTypeCount > 0) ReadResult.Denied else ReadResult.Empty
         if (clip.itemCount == 0) return ReadResult.Empty
         val item = clip.getItemAt(0)
 

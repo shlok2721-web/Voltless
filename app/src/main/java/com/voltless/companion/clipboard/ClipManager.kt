@@ -84,6 +84,8 @@ class ClipManager(
     @Volatile private var server: BluetoothServerSocket? = null
     private var watcherJob: Job? = null
     @Volatile private var lastPrivTimestamp = 0L
+    /** When the privileged reader last returned real clipboard data (it may be "ready" yet unable to read). */
+    @Volatile private var privReadOkAt = 0L
 
     @Volatile private var backoffUntil = 0L
     /** Set by Core: true while a file transfer owns the radios. Clipboard dials wait for it instead of competing. */
@@ -229,13 +231,14 @@ class ClipManager(
     }
 
     private fun onClipChangedInBackground() {
+        Log.d(TAG, "clipboard changed (appFocused=$appFocused)")
         if (appFocused) return
-        if (!prefs.clipSync.value || !prefs.hasPeer()) return
-        // With privileged access the poller already sees every copy.
-        if (ShizukuBridge.status.value == ShizukuStatus.READY) return
-        if (System.currentTimeMillis() < ignoreUntil) return
+        if (!prefs.clipSync.value || !prefs.hasPeer()) { Log.d(TAG, "ignored: sync off or no peer"); return }
+        // Skip only if the privileged poller is genuinely reading clips; "ready" alone does not mean it can.
+        if (System.currentTimeMillis() - privReadOkAt < 10_000) { Log.d(TAG, "ignored: privileged reader works"); return }
+        if (System.currentTimeMillis() < ignoreUntil) { Log.d(TAG, "ignored: our own write"); return }
         val ts = ClipboardAccess.clipTimestamp(ctx)
-        if (ts != 0L && ts == lastTimestamp) return
+        if (ts != 0L && ts == lastTimestamp) { Log.d(TAG, "ignored: already handled"); return }
         // Copying often fires several callbacks in a row: act once, shortly after the last.
         mainHandler.removeCallbacks(launchReader)
         mainHandler.postDelayed(launchReader, READER_DELAY_MS)
@@ -246,9 +249,11 @@ class ClipManager(
         val pm = ctx.getSystemService(PowerManager::class.java)
         if (pm != null && !pm.isInteractive) return // screen off: nothing was copied by the user just now
         if (!Settings.canDrawOverlays(ctx)) {
+            Log.w(TAG, "cannot start the reader: 'Display over other apps' is not allowed")
             setStatus("Allow “Display over other apps” for Voltless so copies in other apps sync in the background.", true)
             return
         }
+        Log.d(TAG, "starting the clipboard reader")
         try {
             ctx.startActivity(
                 Intent(ctx, ClipboardSendActivity::class.java)
@@ -265,6 +270,7 @@ class ClipManager(
         val raw = ShizukuBridge.call(ctx) { it.getClipboardText() }
         if (raw.isEmpty() || raw.startsWith("FAILED")) return
         val obj = try { JSONObject(raw) } catch (_: Exception) { return }
+        privReadOkAt = System.currentTimeMillis()
         val timestamp = obj.optLong("timestamp", 0L)
         if (timestamp != 0L && timestamp == lastPrivTimestamp) return
         lastPrivTimestamp = timestamp
@@ -296,6 +302,8 @@ class ClipManager(
         when (val r = ClipboardAccess.read(from, auto = false)) {
             is ClipboardAccess.ReadResult.Ok -> send(r.payload, manual = true, toast = toast)
             ClipboardAccess.ReadResult.Empty -> report("The clipboard is empty.", true, toast)
+            ClipboardAccess.ReadResult.Denied ->
+                report("Android did not allow reading the clipboard. Open Voltless and try again.", true, toast)
             is ClipboardAccess.ReadResult.Error -> report(r.message, true, toast)
             ClipboardAccess.ReadResult.Skip -> {}
         }
@@ -305,17 +313,23 @@ class ClipManager(
      * Called while Voltless is in the foreground (window focus gained, or the clipboard changed while open): if
      * auto-sync is on and the clipboard holds something new, send it. Reading is only possible while focused.
      */
-    fun onAppFocused(from: Context) {
-        if (!prefs.clipSync.value || !prefs.hasPeer()) return
+    fun onAppFocused(from: Context): Boolean {
+        if (!prefs.clipSync.value || !prefs.hasPeer()) return true
         val ts = ClipboardAccess.clipTimestamp(from)
-        if (ts != 0L && ts == lastTimestamp) return
-        lastTimestamp = ts
-        if (System.currentTimeMillis() < ignoreUntil) return
+        if (ts != 0L && ts == lastTimestamp) return true
+        if (System.currentTimeMillis() < ignoreUntil) { lastTimestamp = ts; return true }
         when (val r = ClipboardAccess.read(from, auto = true)) {
-            is ClipboardAccess.ReadResult.Ok -> if (r.payload.sha256 != lastHash) send(r.payload, manual = false, toast = false)
-            is ClipboardAccess.ReadResult.Error -> setStatus(r.message, true)
-            else -> {}
+            is ClipboardAccess.ReadResult.Ok -> {
+                lastTimestamp = ts
+                Log.d(TAG, "read ${r.payload.describe()} from the clipboard")
+                if (r.payload.sha256 != lastHash) send(r.payload, manual = false, toast = false)
+            }
+            is ClipboardAccess.ReadResult.Error -> { lastTimestamp = ts; setStatus(r.message, true) }
+            // Not focused yet: do not remember this clip as handled, the caller tries again in a moment.
+            ClipboardAccess.ReadResult.Denied -> { Log.d(TAG, "clipboard read denied (no focus yet)"); return false }
+            else -> lastTimestamp = ts
         }
+        return true
     }
 
     private fun send(payload: ClipPayload, manual: Boolean, toast: Boolean) {
